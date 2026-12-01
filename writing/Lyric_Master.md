@@ -48,6 +48,18 @@ repeating without development; lines that only work on the page.
 
 Don't invent faults. Protect purposeful oddness, fresh images, humour and useful roughness.
 
+## Word choice and sung flow
+
+Before the first draft, use the creator's available earlier lyrics to notice familiar words, physical details and images that have already carried a lot of work. Keep the useful habits of the voice. Give the new song its own actions and details. Record the comparison against the material actually available.
+
+Read the complete draft in sequence. Mark crowded repeats of a word, places where several different words describe the same object or action, and stresses that keep landing on the same sound. Check across verse, chorus and bridge boundaries. Repeat a hook or detail when the return earns new meaning, such as a change of speaker or stakes.
+
+When the listener can already identify the thing, choose the beat on which to name it. Use a familiar material, an audible detail or a visible action where it can carry the rest. Keep meaning clear on a first listen. Give each section a new action or consequence instead of running through new names for the same image.
+
+Read it in ordinary sung phrases. Check where the stress lands, where consonants pile up, and whether the next breath has room. Use plain English that travels across regions. Preserve exact creator wording and any idiom required by the setting or character.
+
+The independent reviewer checks word repetition, repeated images, sung flow and register on the exact candidate before handoff. Name material faults with the affected lines and the repair needed. Give an intentional return a reason grounded in those lines.
+
 Vocal delivery (hard rule)
     • Write lines like spoken lines; they get performed as sung lines. "Sung, not spoken" belongs in the
        music direction, never in the line length.
