@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {test} from "node:test";
 import {readFileSync} from "node:fs";
 import {AGENTS,GATED_KINDS,buildPlan,authorisation,modelInstruction,parseImageSize,reviewPassed} from "../supabase/functions/_shared/production.mjs";
+import {isLyricDraft,lyricEvidence,lyricReviewResult} from "../supabase/functions/_shared/lyric-review.mjs";
 
 test("explanation and planning cannot authorise generation",()=>{
   const plan=buildPlan({workflow:"visual",intent:"plan"});
@@ -136,6 +137,173 @@ test("a review passes only on an explicit PASS verdict",()=>{
  for(const ok of ["VERDICT: PASS","VERDICT: PASS\nAll checks met","\n  verdict:pass - fine"])assert.equal(reviewPassed(ok),true,ok);
  for(const no of ["VERDICT: REPAIR","**VERDICT: PASS**","VERDICT: PASSED","I think VERDICT: PASS","",null,undefined])assert.equal(reviewPassed(no),false,String(no));
 });
+
+const crowdedLyric = `[Verse 1]
+The bowl caught the light.
+The bowl slipped against your apron.
+Rain marked the apron.
+
+[Chorus]
+Leave the porch light on.
+
+[Verse 2]
+The bowl broke on the step.
+
+[Chorus]
+[Softly]
+Leave the porch light on.`;
+
+const clearLyricChecks = {
+ word_repetition:{status:"clear",finding:'“The bowl” identifies what fell. “Leave the porch light on” is the refrain.'},
+ image_repetition:{status:"clear",finding:"The slip and break are one action, followed by the porch-light refrain."},
+ sung_flow:{status:"clear",finding:"Each line has room for one breath."},
+ register:{status:"clear",finding:"The action can be understood on the first listen."}
+};
+
+test("lyric evidence notices clustered words and older usage without counting an exact chorus hook",()=>{
+ const evidence=lyricEvidence(crowdedLyric,["Blue apron and a fork","An apron in the yard"]);
+ assert.deepEqual(evidence.repeated_words.find(entry=>entry.word==="bowl"),{word:"bowl",uses:3,lines:[2,3,10]});
+ assert.ok(!evidence.repeated_words.some(entry=>entry.word==="porch"));
+ assert.deepEqual(evidence.earlier_lyric_word_use,[{word:"apron",earlier_lyrics:2}]);
+ assert.equal(lyricEvidence(crowdedLyric,null).earlier_lyrics_examined,null);
+ assert.equal(isLyricDraft("writing",null,crowdedLyric),true);
+ assert.equal(isLyricDraft("writing_rewrite","story","A short story about a singer."),false);
+ assert.throws(()=>lyricReviewResult({verdict:"PASS",findings:"Looks good",lyric_checks:{}}),/lacks evidence/);
+});
+
+test("automatic lyric review records repairs, reopens revision and passes the exact clean draft",async t=>{
+ const origin="https://studio-test.invalid";
+ const owner="10000000-0000-4000-8000-000000000001";
+ const project="10000000-0000-4000-8000-000000000002";
+ const runId="10000000-0000-4000-8000-000000000003";
+ const source="10000000-0000-4000-8000-000000000004";
+ const sourceVersion="10000000-0000-4000-8000-000000000005";
+ const env={SUPABASE_URL:origin,SUPABASE_PUBLISHABLE_KEY:"mock",OPENAI_API_KEY:"mock",CBTED_TEXT_MODEL:"mock",CBTED_ALLOW_PAID_GENERATION:"true",CBTED_MAX_PAID_STEPS_PER_RUN:"30"};
+ const previousDeno=globalThis.Deno;
+ let handler;
+ globalThis.Deno={env:{get:key=>env[key]},serve:callback=>{handler=callback;}};
+ t.after(()=>{globalThis.Deno=previousDeno;});
+
+ const run={id:runId,project_id:project,source_version_id:sourceVersion,workflow:"song_video",intent:"execute",status:"running",instructions:"Develop this song."};
+ const plan=buildPlan({workflow:run.workflow,intent:run.intent});
+ const steps=plan.steps.map(({key,sequence,...step})=>({
+  ...step,step_key:key,sequence_index:sequence,status:sequence<7?"passed":"pending",attempt_number:0,
+  ...(key==="writing_proofread"?{output_text:crowdedLyric}:{})
+ }));
+ let attempts=[];
+ let modelReply={verdict:"PASS",findings:"Review complete.",lyric_checks:{...clearLyricChecks,
+   word_repetition:{status:"repair",finding:'“The bowl caught the light”, “The bowl slipped against your apron” and “The bowl broke on the step” repeat the object before the break. Name it once at impact.'}}};
+ const prompts=[];
+ const operations=[];
+ t.mock.method(globalThis,"fetch",async (input,options)=>{
+  const url=new URL(input);
+  const path=url.pathname.split("/").pop();
+  if(url.host==="api.openai.com"){
+   const body=JSON.parse(options.body);
+   prompts.push({schema:body.text.format.schema,text:body.input[0].content[0].text});
+   return Response.json({id:"mock-review",status:"completed",output:[{content:[{type:"output_text",text:JSON.stringify(modelReply)}]}]});
+  }
+  assert.equal(url.origin,origin);
+  if(path==="user")return Response.json({id:owner});
+  if(path==="production_runs")return Response.json([run]);
+  if(path==="production_steps")return Response.json(steps);
+  if(path==="production_approvals" || path==="project_rules")return Response.json([]);
+  if(path==="production_step_attempts"){
+   const key=url.searchParams.get("step_key");
+   return Response.json(key?attempts.filter(item=>key==="eq."+item.step_key):attempts);
+  }
+  if(path==="source_versions")return Response.json([{id:sourceVersion,source_id:source,source:{source_kind:"song"}}]);
+  if(path==="sources"){
+   assert.equal(url.searchParams.get("project.owner_id"),"eq."+owner);
+   assert.equal(url.searchParams.get("id"),"neq."+source);
+   return Response.json([
+    {id:"older-a",project:{owner_id:owner},versions:[{content:"That blue apron"}]},
+    {id:"older-b",project:{owner_id:owner},versions:[{content:"An apron on the peg"}]},
+    {id:"outside",project:{owner_id:"different-owner"},versions:[{content:"Foreign manuscript"}]}
+   ]);
+  }
+  if(path==="cbted-mcp")return Response.json({result:{structuredContent:{documents:["core/CBTeD_Workflow.md","writing/Writing_Studio.md","writing/Lyric_Master.md"].map(path=>({path,sha:"mock",content:"Test rules"}))}}});
+  assert.ok(path.startsWith("cbted_"),url.href);
+  operations.push({path,body:JSON.parse(options.body)});
+  return Response.json(true);
+ });
+ // The deploy runner can have a Node version without native .ts imports.
+ const entrypoint=new URL("../supabase/functions/cbted-orchestrator/index.ts",import.meta.url);
+ const shared=new URL("../_shared/",entrypoint);
+ const script=readFileSync(entrypoint,"utf8").replaceAll('from "../_shared/', 'from "'+shared.href);
+ await import("data:text/javascript;base64,"+Buffer.from(script).toString("base64"));
+ const execute=()=>handler(new Request(origin+"/functions/v1/cbted-orchestrator/execute-next",{
+  method:"POST",headers:{authorization:"Bearer mock-user"},body:JSON.stringify({run_id:runId})
+ }));
+
+ const author=steps.find(step=>step.step_key==="writing_draft");
+ const reviewReply=modelReply;
+ author.status="pending";
+ modelReply={status:"complete",artifact:crowdedLyric,reason:""};
+ assert.equal((await (await execute()).json()).step,"writing_draft");
+ assert.match(prompts.at(-1).text,/"word":"apron","earlier_lyrics":2/);
+ assert.match(prompts.at(-1).text,/Read the whole draft through in natural sung phrases/);
+ author.status="passed";
+ modelReply=reviewReply;
+ operations.length=0;
+ prompts.length=0;
+
+ const repaired=await (await execute()).json();
+ assert.equal(repaired.revision_cycle_reopened,true,JSON.stringify(repaired));
+ assert.deepEqual(operations.map(operation=>operation.path),["cbted_claim_production_step","cbted_finish_production_step","cbted_retry_production_step"]);
+ const failure=operations[1].body;
+ assert.equal(failure.p_result,"failed");
+ assert.match(failure.p_text,/^VERDICT: REPAIR\n[\s\S]*Name it once at impact/);
+ assert.equal(failure.p_evidence.lyric_checks.word_repetition.status,"repair");
+ assert.deepEqual(prompts[0].schema.properties.lyric_checks.required,Object.keys(clearLyricChecks));
+ assert.ok(prompts[0].text.includes(crowdedLyric));
+ assert.match(prompts[0].text,/"word":"bowl","uses":3/);
+ assert.match(prompts[0].text,/"earlier_lyrics_examined":2/);
+ assert.doesNotMatch(prompts[0].text,/Foreign manuscript|That blue apron/);
+
+ const reviewStep=steps.find(step=>step.step_key==="writing_review");
+ const proofStep=steps.find(step=>step.step_key==="writing_proofread");
+ attempts=[
+  {step_key:"writing_review",recorded_at:"2026-08-01T10:00:00Z",attempt_number:1,output_text:failure.p_text,evidence:failure.p_evidence},
+  {step_key:"writing_proofread",recorded_at:"2026-08-01T10:00:00Z",status:"passed",output_text:crowdedLyric}
+ ];
+ reviewStep.attempt_number=1;
+ operations.length=0;
+ const rewrite=steps.find(step=>step.step_key==="writing_rewrite");
+ rewrite.status="pending";
+ proofStep.status="pending";
+ const cleanLyric=`[Verse]\nIt slipped while you were turning.\nThe bowl broke on the step.\n\n[Chorus]\nLeave the porch light on.`;
+ modelReply={status:"complete",artifact:cleanLyric,reason:""};
+ assert.equal((await (await execute()).json()).step,"writing_rewrite");
+ assert.ok(prompts.at(-1).text.includes(crowdedLyric));
+ assert.match(prompts.at(-1).text,/Name it once at impact/);
+
+ operations.length=0;
+ rewrite.status="passed";
+ proofStep.status="passed";
+ proofStep.output_text=cleanLyric;
+ modelReply={verdict:"PASS",findings:"Review complete.",lyric_checks:clearLyricChecks};
+ assert.equal((await (await execute()).json()).review_failed,false);
+ assert.equal(operations[1].body.p_result,"passed");
+ assert.ok(prompts.at(-1).text.includes(cleanLyric));
+
+ operations.length=0;
+ const previousPromptCount=prompts.length;
+ reviewStep.attempt_number=2;
+ proofStep.output_text=crowdedLyric;
+ attempts=[
+  ...attempts,
+  {step_key:"writing_review",recorded_at:"2026-08-01T09:00:00Z",attempt_number:0,output_text:"VERDICT: REPAIR\nEarlier general feedback."},
+  {step_key:"writing_proofread",recorded_at:"2026-08-01T09:00:00Z",status:"passed",output_text:crowdedLyric}
+ ];
+ modelReply=reviewReply;
+ const jointFallback=await (await execute()).json();
+ assert.equal(jointFallback.revision_cycle_reopened,false);
+ assert.match(jointFallback.reason,/No reviewed lyric is eligible/);
+ assert.equal(operations.at(-1).body.p_result,"failed");
+ assert.equal(prompts.length,previousPromptCount+1,"A known failing version never reaches the ballots");
+});
+
 test("orchestrator uses the shared checks and blocks unbuilt publishing",()=>{
  const src=readFileSync(new URL("../supabase/functions/cbted-orchestrator/index.ts",import.meta.url),"utf8");
  assert.match(src,/parseImageSize\(size\)/);

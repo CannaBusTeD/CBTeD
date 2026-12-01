@@ -2,6 +2,7 @@
 // Native ChatGPT tools cannot be intercepted here. Backend-managed execution IS gated.
 import {AGENTS,buildPlan,authorisation,modelInstruction,parseImageSize,reviewPassed} from "../_shared/production.mjs";
 import {inspectAudio,readReviewAudio} from "../_shared/audio-review.mjs";
+import {isLyricDraft,lyricStageDirection,lyricCheckSchema,lyricReviewResult,hasLyricRepairs} from "../_shared/lyric-review.mjs";
 const ROOT=(Deno.env.get("SUPABASE_URL")||"").replace(/\/$/,"");
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function key(){
@@ -30,7 +31,7 @@ async function identity(request){
 }
 const dbHeaders=(token,write=false)=>({apikey:key(),Authorization:"Bearer "+token,"content-type":"application/json",...(write?{Prefer:"return=representation"}:{})});
 async function rest(token,table,query={}){
- const permitted=["projects","source_versions","approvals","project_rules","production_runs","production_steps","production_approvals","production_step_attempts","assets","handoffs"];
+ const permitted=["projects","sources","source_versions","approvals","project_rules","production_runs","production_steps","production_approvals","production_step_attempts","assets","handoffs"];
  if(!permitted.includes(table))throw Error("Invalid table");
  const qs=new URLSearchParams(query);
  return requestJSON(ROOT+"/rest/v1/"+table+"?"+qs,dbHeaders(token));
@@ -79,16 +80,30 @@ async function fullRulebook(studio){
  if(result.error||result.result?.isError)throw Error("Full master/studio rules unavailable");
  const payload=result.result?.structuredContent||JSON.parse(result.result?.content?.[0]?.text||"{}");
  if(!Array.isArray(payload.documents)||!payload.documents.some(d=>d.path==="core/CBTeD_Workflow.md"))throw Error("Master source missing");
- const required=studio==="visual"
-   ?["core/CBTeD_Workflow.md","visual/Visual_Studio.md","visual/sources/Image_Generation_Workflow.md","visual/Visual_Studio_Operating_Procedure.md"]
-   :["core/CBTeD_Workflow.md"];
+ const studioRules={
+   visual:["visual/Visual_Studio.md","visual/sources/Image_Generation_Workflow.md","visual/Visual_Studio_Operating_Procedure.md"],
+   writing:["writing/Writing_Studio.md","writing/Lyric_Master.md"]
+ };
+ const required=["core/CBTeD_Workflow.md",...(studioRules[studio]||[])];
  const missing=required.filter(path=>!payload.documents.some(d=>d.path===path&&typeof d.content==="string"&&d.content.trim()));
  if(missing.length)throw Error("Complete rulebook source missing: "+missing.join(", "));
  const manifest=payload.documents.map(d=>({path:d.path,sha:d.sha,characters:d.content.length}));
  return "BACKEND-VERIFIED COMPLETE AUTHORITATIVE RULEBOOK BUNDLE. The backend retrieved the full pinned contents before this stage. Required source files are present and embedded below. Do not claim that these rules are unavailable and do not ask the creator to supply them again. Manifest: "+JSON.stringify(manifest)+"\n\n"+
    payload.documents.map(d=>"SOURCE "+d.path+" SHA "+d.sha+"\n"+d.content).join("\n\n");
 }
-function takePrompt(s,step,rulebook,original,projectRules){
+async function earlierLyrics(token,ownerId,sourceId){
+ // Explicit owner scope also applies when the scheduled worker uses the service role.
+ const rows=await rest(token,"sources",{
+   select:"id,project:projects!inner(owner_id),versions:source_versions(content)",
+   "project.owner_id":"eq."+ownerId,source_kind:"in.(song,lyrics)",
+   order:"created_at.desc",limit:"12","versions.order":"version_number.desc","versions.limit":"1",
+   ...(sourceId?{id:"neq."+sourceId}:{})
+ });
+ return rows.filter(row=>row.project?.owner_id===ownerId && row.id!==sourceId)
+   .map(row=>row.versions?.[0]?.content).filter(lyric=>typeof lyric==="string" && lyric.trim());
+}
+
+function takePrompt(s,step,rulebook,original,projectRules,lyrics=null){
  const completed=s.steps.filter(x=>x.status==="passed");
  const selected=completed.find(item=>item.step_key==="writing_review")?.evidence?.selected_manuscript;
  const inputs=completed.map(x=>({stage:x.step_key,artifact:selected && x.step_key==="writing_proofread"?selected:x.output_text||null,asset_id:x.asset_id||null}));
@@ -106,6 +121,7 @@ function takePrompt(s,step,rulebook,original,projectRules){
  const editorialAuthority=originalProduction ? "\nYou are developing an original commissioned work. Within the authorised stage, the assigned specialist chooses the strongest editorial and staging options. Suggestions from earlier agents are advisory, not creator mandates. The creator brief and exact hook take precedence over additions by previous agents. Do not ask the creator to choose between draft variants." : "";
  const editingText=revisionSource || manuscript || original;
  const attachment=step.studio==="writing" && editingText ? "\n\nBEGIN EXACT MANUSCRIPT\n"+editingText+"\nEND EXACT MANUSCRIPT" : "";
+ const lyricNotes=lyrics ? lyricStageDirection(step.agent,revisionSource || manuscript || lyrics.source,lyrics.catalogue) : "";
  const songWorkflow=["idea_to_publish_audio","song_video","song_video_publish"].includes(s.run.workflow);
  const songDirection=songWorkflow && step.key==="writing_draft" ? "\nFor a commissioned original at writing_draft, the saved idea is the source and this stage creates the first unreviewed lyric sheet. No existing manuscript or lyric-editing mode selection is required. Write the complete first draft requested by the brief. A quoted hook can recur across developed verses and refrains. A short target duration is flexible when the brief permits it. Keep arrangement packaging for audio_direction." : "";
  const sunoPackage=songWorkflow && step.key==="audio_direction" ? "\nPreserve the reviewed lyric verbatim. Return separate Suno lyrics and style fields. The lyrics field must fit 5000 characters including bracketed arrangement and performance cues throughout. A provider job, funded quote, generated recording, listening approval and visual timings come later. The reviewed manuscript is the prerequisite for this text-only stage. Match the explicit genre, voices and project palette. Include only supported optional settings." : "";
@@ -124,7 +140,8 @@ function takePrompt(s,step,rulebook,original,projectRules){
    return modelInstruction(step,rulebook,projectRules,manuscript,JSON.stringify(audioInputs),s.run.instructions)+sunoPackage+
      "\nPrepare the requested text deliverable now. Audio selection names the provider and one planned operation. Credit approval applies to submission later. Do not claim a recording, inspection, spend or runtime verification.";
  }
- return task+editorialAuthority+songDirection+sunoPackage+"\n"+deliverable+"\nThe backend has already retrieved the project and stage state above. For a new work the saved brief authorizes an original draft. Treat generated manuscripts as working versions. Use the exact manuscript above for editorial tasks. Complete only your assigned stage. Return status complete with the actual deliverable, or blocked with the missing prerequisite in reason. Never mark a request for input complete."+attachment;
+ const responseInstructions=step.agent==="writing_reviewer" ? "" : " Return status complete with the actual deliverable, or blocked with the missing prerequisite in reason. Never mark a request for input complete.";
+ return task+editorialAuthority+songDirection+sunoPackage+"\n"+deliverable+"\nThe backend has already retrieved the project and stage state above. For a new work the saved brief authorizes an original draft. Treat generated manuscripts as working versions. Use the exact manuscript for editorial tasks. Complete only your assigned stage."+responseInstructions+attachment+lyricNotes;
 
 }
 async function privateImageData(token,asset){
@@ -171,23 +188,24 @@ async function priorLyricReviews(token, runId){
    run_id:"eq."+runId,step_key:"eq.writing_proofread",status:"eq.passed",
    recorded_at:"in.("+reviews.map(item=>item.recorded_at).join(",")+")"
  });
- return reviews.map(review=>({round:review.attempt_number,findings:review.output_text,
+ return reviews.map(review=>({round:review.attempt_number,findings:review.output_text,lyric_checks:review.evidence?.lyric_checks,
    manuscript:proofs.find(proof=>proof.recorded_at===review.recorded_at)?.output_text||null}));
 }
 
 function draftCandidates(rounds){
  const distinct=new Map();
+ const ineligible=new Set(rounds.filter(row=>hasLyricRepairs(row.lyric_checks)).map(row=>row.manuscript));
  for(const row of rounds){
-   if(row.manuscript?.trim() && !distinct.has(row.manuscript))distinct.set(row.manuscript,row);
+   if(row.manuscript?.trim() && !ineligible.has(row.manuscript) && !distinct.has(row.manuscript))distinct.set(row.manuscript,row);
  }
  return [...distinct.values()];
 }
 
 async function jointLyricChoice(s, rounds, rulebook, projectRules){
  const drafts=draftCandidates(rounds);
- if(!drafts.length)throw Error("The reviewed lyrics are unavailable for joint selection");
+ if(!drafts.length)throw Error("No reviewed lyric is eligible for joint selection");
  const ids=drafts.map(row=>String(row.round));
- const common="Choose among these existing reviewed manuscripts for the requested song. Rank acceptable drafts best first. Exclude only drafts that violate a binding creator requirement. Include an empty ranking if none can be used. Weigh sung cadence, chorus movement, and the unresolved findings. Do not ask for another rewrite.\n"+JSON.stringify({brief:s.run.instructions,projectRules,rulebook,drafts});
+ const common="Choose among these existing reviewed manuscripts for the requested song. Rank acceptable drafts best first. Exclude drafts that violate a binding writing rule or creator requirement. Include an empty ranking if none can be used. Check word repetition, repeated imagery, sung flow, register, chorus movement and the unresolved findings against the exact words. Do not ask for another rewrite.\n"+JSON.stringify({brief:s.run.instructions,projectRules,rulebook,drafts});
  const writer=await runText("As the lyric writer: "+common,null,false,true,ids);
  const reviewer=await runText("As the independent reviewer deciding the strongest draft together with the writer: "+common+"\nWriter ballot: "+JSON.stringify(writer.vote),null,false,true,ids);
  const eligible=reviewer.vote.ranking.filter(id=>writer.vote.ranking.includes(id));
@@ -200,7 +218,7 @@ async function jointLyricChoice(s, rounds, rulebook, projectRules){
  const selected=drafts.find(row=>String(row.round)===eligible[0]);
  return {text:"JOINT SELECTION: reviewed draft "+selected.round+"\nWriter: "+writer.vote.reason+"\nReviewer: "+reviewer.vote.reason,
    provider:"openai-responses",model:reviewer.model,selection:{check:"writer_reviewer_selection",selected_review_round:selected.round,
-     selected_manuscript:selected.manuscript,review_rounds:rounds.map(row=>({round:row.round,findings:row.findings})),
+     selected_manuscript:selected.manuscript,review_rounds:rounds.map(row=>({round:row.round,findings:row.findings,lyric_checks:row.lyric_checks})),
      writer:{...writer.vote,response_id:writer.response_id},reviewer:{...reviewer.vote,response_id:reviewer.response_id}}};
 }
 
@@ -208,10 +226,13 @@ async function runText(prompt,imageData=null,isReview=false,revision=false,ballo
  const imageDataUrls=Array.isArray(imageData)?imageData:(imageData?[imageData]:[]);
  const secret=Deno.env.get("OPENAI_API_KEY"),model=revision?(Deno.env.get("CBTED_EDITORIAL_REPAIR_MODEL")||"gpt-5.4-mini"):Deno.env.get("CBTED_TEXT_MODEL");
  if(!secret||!model)throw Error("Text provider is not configured");
+ const lyricReview=isReview==="lyrics";
+ const reviewFields={verdict:{type:"string",enum:["PASS","REPAIR","BLOCKED"]},findings:{type:"string"},
+   ...(lyricReview?{lyric_checks:lyricCheckSchema}:{})};
  const schema=songSections ? {type:"object",additionalProperties:false,properties:{
    style:{type:"string"},cues:{type:"array",items:{type:"object",additionalProperties:false,properties:{section:{type:"integer"},direction:{type:"string"}},required:["section","direction"]}}
  },required:["style","cues"]} : ballotIds ? {type:"object",additionalProperties:false,properties:{ranking:{type:"array",items:{type:"string",enum:ballotIds}},reason:{type:"string"}},required:["ranking","reason"]} : isReview
-  ? {type:"object",additionalProperties:false,properties:{verdict:{type:"string",enum:["PASS","REPAIR","BLOCKED"]},findings:{type:"string"}},required:["verdict","findings"]}
+  ? {type:"object",additionalProperties:false,properties:reviewFields,required:Object.keys(reviewFields)}
   : {type:"object",additionalProperties:false,properties:{status:{type:"string",enum:["complete","blocked"]},artifact:{type:"string"},reason:{type:"string"}},required:["status","artifact","reason"]};
  const result=await requestJSON("https://api.openai.com/v1/responses",
  {Authorization:"Bearer "+secret,"content-type":"application/json"},"POST",
@@ -238,7 +259,8 @@ async function runText(prompt,imageData=null,isReview=false,revision=false,ballo
  }
  if(isReview){
   if(!stage.findings?.trim()||!["PASS","REPAIR"].includes(stage.verdict))throw Error("Review lacks required input: "+String(stage.findings||"").slice(0,230));
-  return {text:"VERDICT: "+stage.verdict+"\n"+stage.findings,provider:"openai-responses",model,response_id:result.id};
+  const review=lyricReview?lyricReviewResult(stage):stage;
+  return {text:"VERDICT: "+review.verdict+"\n"+review.findings,provider:"openai-responses",model,response_id:result.id,lyric_checks:review.checks};
  }
  if(stage.status!=="complete" || !stage.artifact?.trim() )throw Error("Stage did not produce a deliverable: "+String(stage.reason||"empty artifact").slice(0,230));
  return {text:stage.artifact,provider:"openai-responses",model,response_id:result.id};
@@ -375,12 +397,17 @@ async function executeOne(token,user,s,delegatedOperation=null){
    return {executed:false,blocked:[{step:chosen.key,reason:"Verified image prompt missing"}]};
  const rulebook=await fullRulebook(chosen.studio);
  const src=s.run.source_version_id
-   ? (await rest(token,"source_versions",{id:"eq."+s.run.source_version_id,project_id:"eq."+s.run.project_id,limit:"1"}))[0]
+   ? (await rest(token,"source_versions",{id:"eq."+s.run.source_version_id,project_id:"eq."+s.run.project_id,limit:"1",
+       ...(chosen.studio==="writing"?{select:"*,source:sources(source_kind)"}:{})}))[0]
    : null;
  const rules=await rest(token,"project_rules",{project_id:"eq."+s.run.project_id,order:"created_at.desc",limit:"500"});
  const original=[src?.content||"",src?.ideas||"",src?.suggested_text||""].filter(Boolean).join("\n\n");
  const projectRules=rules.map(r=>r.scope+" "+r.rule_key+" revision "+r.revision_number+" locked "+r.is_locked+": "+r.body).join("\n");
- let prompt=takePrompt(s,chosen,rulebook,original,projectRules);
+ const hasFullEditorialRun=s.steps.some(item=>item.step_key==="writing_proofread");
+ const workingDraft=[...other].reverse().find(item=>["writing_proofread","writing_rewrite","writing_draft"].includes(item.step_key))?.output_text;
+ const lyricStage=chosen.studio==="writing" && hasFullEditorialRun && isLyricDraft(s.run.workflow,src?.source?.source_kind,workingDraft || src?.content,s.run.instructions);
+ const lyrics=lyricStage?{source:src?.content,catalogue:await earlierLyrics(token,user,src?.source_id).catch(()=>null)}:null;
+ let prompt=takePrompt(s,chosen,rulebook,original,projectRules,lyrics);
  let soundtrack=null;
  if (["scene_storyboarder","storyboarding_director","visual_analyst","visual_tool_selector","visual_prompt_writer","image_generator"].includes(chosen.agent)) {
   soundtrack = await readSoundtrackBrief(token, s);
@@ -409,7 +436,7 @@ async function executeOne(token,user,s,delegatedOperation=null){
    prompt+="\nDirectly transcribed speaker labels and first sung lines from this manuscript: "+JSON.stringify(assignments)+". Cross-check every claim about a missing voice or hook against those lines. Assess developed parts over the entire song. A requirement for a developed part does not impose a separate verse inside each chorus. Ground every repair in the actual lyric and a specific creator requirement or editorial rule.";
  }
  if(chosen.agent==="writing_reviewer")prompt+="\nJudge only the current manuscript against the creator brief and applicable rules. A line the creator explicitly requires is fixed. Check each named performer actually delivers the requested hook. Request repairs only for a concrete material problem present in this manuscript. A hypothetical risk, lack of a compliance statement, or a preference in an earlier agent draft is not a defect.";
- if(chosen.agent==="writing_reviewer")prompt+="\n\nPerform an independent, sceptical full-result review. Check the exact source and every Lyric Master constraint, including meaning, sung phrasing and synthetic construction. VERDICT: PASS only when no material faults remain. Otherwise start exactly VERDICT: REPAIR and describe specific lines, failure mechanisms and repair instructions. Return a verdict and findings only. If the manuscript is present, any editorial defect must receive REPAIR with actionable instructions. BLOCKED is only for missing or unreadable source material. The reviewer never rewrites. Completion of steps is not proof of quality.";
+ if(chosen.agent==="writing_reviewer")prompt+="\n\nPerform an independent, sceptical review of the assigned result. Check the exact source and every applicable writing constraint. Return PASS only when no material faults remain. Otherwise return REPAIR and describe specific lines, failure mechanisms and repair instructions in the structured review. BLOCKED is only for missing or unreadable source material. The reviewer never rewrites. Completion of stages does not establish quality.";
  if(chosen.agent==="image_reviewer")prompt+="\nInspect the attached generated image against its approved visual prompt, creator brief and visual rules. Return PASS when the image meets the requirements, REPAIR with specific visible defects when it does not, or BLOCKED when the image cannot be inspected.";
  const imageData=chosen.agent==="image_reviewer"
    ?await loadActualImage(token,s.run.project_id,s.steps.find(x=>x.step_key==="visual_generate_"+chosen.key.split("_").pop()))
@@ -431,12 +458,12 @@ async function executeOne(token,user,s,delegatedOperation=null){
  if(approvedReplacement && chosen.key==="writing_proofread"){
    // The replacement arrived after the last rewrite. Proofread its actual text.
    const input={...s,steps:s.steps.map(item=>item.step_key==="writing_rewrite"?{...item,output_text:src.content}:item)};
-   prompt=takePrompt(input,chosen,rulebook,original,projectRules);
+   prompt=takePrompt(input,chosen,rulebook,original,projectRules,lyrics);
  }
  await mutate("cbted_claim_production_step",{p_run:s.run.id,p_step:chosen.key});
  try{
    let result;
-   const songReview=chosen.key==="writing_review" && s.steps.some(item=>item.step_key==="writing_proofread");
+   const songReview=chosen.key==="writing_review" && hasFullEditorialRun;
    const prior=songReview?await priorLyricReviews(token,s.run.id):[];
    if(prior.length>=3){
      result=await jointLyricChoice(s,prior,rulebook,projectRules);
@@ -453,11 +480,11 @@ async function executeOne(token,user,s,delegatedOperation=null){
    }else if(chosen.agent==="visual_tool_selector"){
      if(!visualToolInventory?.configured)throw Error("Image provider selection is blocked: OPENAI_API_KEY or CBTED_IMAGE_MODEL is not configured.");
      result={text:"Selected configured private image tool: "+visualToolInventory.provider+" / "+visualToolInventory.model+". This records tool selection only. Generation remains deferred to visual_generate_1 and still requires its separate approval; no image was generated and no credits were spent.",provider:"backend-config",model:visualToolInventory.model};
-   }else result=chosen.kind==="text"?await runText(prompt,imageData,isReview,["writing_synthesizer","writing_reviewer","writing_proofreader"].includes(chosen.agent) && s.attempts.some(x=>x.step_key==="writing_review" && x.output_text?.startsWith("VERDICT: REPAIR"))):await runImage(
+   }else result=chosen.kind==="text"?await runText(prompt,imageData,songReview && lyricStage ? "lyrics" : isReview,["writing_synthesizer","writing_reviewer","writing_proofreader"].includes(chosen.agent) && s.attempts.some(x=>x.step_key==="writing_review" && x.output_text?.startsWith("VERDICT: REPAIR"))):await runImage(
     other.find(x=>x.step_key==="visual_prompt_"+chosen.key.split("_").pop())?.output_text||prompt,user,s.run.project_id,token,rules,soundtrack?.reference_ids||[]);
    if(songReview && !result.selection && /^VERDICT:\s*REPAIR/i.test(result.text)){
      const proof=s.steps.find(item=>item.step_key==="writing_proofread" && item.status==="passed");
-     const current={round:actual.attempt_number+1,manuscript:proof?.output_text,findings:result.text};
+     const current={round:actual.attempt_number+1,manuscript:proof?.output_text,findings:result.text,lyric_checks:result.lyric_checks};
      const protectedSource=s.run.source_version_id && (s.steps.some(item=>item.evidence?.imported_source_version_id===s.run.source_version_id) || s.attempts.some(item=>item.evidence?.imported_source_version_id===s.run.source_version_id));
       const normalize=text=>String(text||"").toLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim();
       const quotedLines=text=>Array.from(String(text||"").matchAll(/["“]([^"”\n]{15,240})["”]/g),m=>normalize(m[1])).filter(line=>line.split(" ").length>=5);
@@ -470,7 +497,7 @@ async function executeOne(token,user,s,delegatedOperation=null){
          result.selection.last_review_response_id=findingsId;
        }catch(error){
          await mutate("cbted_finish_production_step",{p_run:s.run.id,p_step:chosen.key,p_result:"failed",p_text:current.findings,
-           p_evidence:{provider:result.provider,model:result.model,response_id:findingsId,selection_error:String(error.message||error).slice(0,300)}});
+           p_evidence:{provider:result.provider,model:result.model,response_id:findingsId,lyric_checks:current.lyric_checks,selection_error:String(error.message||error).slice(0,300)}});
          return {executed:true,step:chosen.key,kind:chosen.kind,review_failed:true,revision_cycle_reopened:false,reason:"Joint draft selection requires attention: "+String(error.message||error).slice(0,200)};
        }
      }
@@ -484,7 +511,7 @@ async function executeOne(token,user,s,delegatedOperation=null){
    await mutate("cbted_finish_production_step",{
     p_run:s.run.id,p_step:chosen.key,p_result:reviewFailed?"failed":"passed",
     p_text:result.text||null,p_asset:result.asset_id||null,
-    p_evidence:{provider:result.provider,model:result.model,response_id:result.response_id||null,...(result.reviewed_asset_id?{reviewed_asset_id:result.reviewed_asset_id}:{}),...(approvedReplacement?{imported_source_version_id:approvedReplacement.id,check:chosen.key==="writing_proofread"?"approved_replacement_proofread":"approved_replacement_imported"}:{check:"provider_returned_and_recorded"}),...result.selection}
+    p_evidence:{provider:result.provider,model:result.model,response_id:result.response_id||null,lyric_checks:result.lyric_checks,...(result.reviewed_asset_id?{reviewed_asset_id:result.reviewed_asset_id}:{}),...(approvedReplacement?{imported_source_version_id:approvedReplacement.id,check:chosen.key==="writing_proofread"?"approved_replacement_proofread":"approved_replacement_imported"}:{check:"provider_returned_and_recorded"}),...result.selection}
    });
    const hasRewriteStage=s.steps.some(step=>step.step_key==="writing_rewrite");
    if(reviewFailed && chosen.key==="writing_review" && hasRewriteStage && /^VERDICT:\s*REPAIR/i.test(result.text)){
