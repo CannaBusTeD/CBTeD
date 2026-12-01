@@ -227,7 +227,11 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
   operations.push({path,body:JSON.parse(options.body)});
   return Response.json(true);
  });
- await import("../supabase/functions/cbted-orchestrator/index.ts");
+ // The deploy runner can have a Node version without native .ts imports.
+ const entrypoint=new URL("../supabase/functions/cbted-orchestrator/index.ts",import.meta.url);
+ const shared=new URL("../_shared/",entrypoint);
+ const script=readFileSync(entrypoint,"utf8").replaceAll('from "../_shared/', 'from "'+shared.href);
+ await import("data:text/javascript;base64,"+Buffer.from(script).toString("base64"));
  const execute=()=>handler(new Request(origin+"/functions/v1/cbted-orchestrator/execute-next",{
   method:"POST",headers:{authorization:"Bearer mock-user"},body:JSON.stringify({run_id:runId})
  }));
