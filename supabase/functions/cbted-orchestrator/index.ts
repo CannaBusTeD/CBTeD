@@ -320,6 +320,36 @@ function configuredRunId(){
  const value=Deno.env.get("CBTED_PAID_RUN_ID")?.trim();
  return value && UUID.test(value) ? value : null;
 }
+function configuredWritingOwnerId(){
+ const value=Deno.env.get("CBTED_WRITING_API_OWNER_ID")?.trim();
+ return value && UUID.test(value) ? value.toLowerCase() : null;
+}
+const ideaWritingAgents=new Set(["idea_developer","idea_critic","idea_refiner"]);
+function isWritingText(step){
+ const agent=AGENTS[step.agent];
+ return step.kind==="text" && agent?.kind==="text" && agent.studio===step.studio &&
+   (step.studio==="writing" || (step.studio==="core" && ideaWritingAgents.has(step.agent)));
+}
+function writingModelConfigured(){
+ return Boolean(Deno.env.get("OPENAI_API_KEY") && Deno.env.get("CBTED_TEXT_MODEL"));
+}
+function paidExecutionEnabled(runId){
+ return Deno.env.get("CBTED_ALLOW_PAID_GENERATION")==="true" || configuredRunId()===runId;
+}
+function requireModelExecution(user,state,step){
+ const owner=configuredWritingOwnerId();
+ const isWritingOwner=owner!==null && user.toLowerCase()===owner;
+ if(isWritingOwner && isWritingText(step)){
+  if(!writingModelConfigured())throw Error("Writing API is not configured");
+  return;
+ }
+ const pinnedRun=configuredRunId();
+ if(!paidExecutionEnabled(state.run.id))throw Error("Paid model execution is disabled");
+ const cap=Number(Deno.env.get("CBTED_MAX_PAID_STEPS_PER_RUN")||0);
+ if(!Number.isInteger(cap)||cap<1||cap>200)throw Error("Set an explicit safe CBTED_MAX_PAID_STEPS_PER_RUN (1..200)");
+ const attempted=state.steps.reduce((count,stage)=>count+(isWritingOwner && isWritingText(stage)?0:(stage.attempt_number||0)),0);
+ if(state.run.id!==pinnedRun && attempted>=cap)throw Error("Run reached its configured paid-operation cap");
+}
 // Bring the owner's selected recording and its measured timing into the visual brief.
 async function readSoundtrackBrief(token, state) {
  const generated = state.steps.find(step => step.step_key === "audio_generate" && step.status === "passed");
@@ -367,11 +397,6 @@ async function reviewSoundtrack(token,s,step,rulebook,projectRules){
 }
 async function executeOne(token,user,s,delegatedOperation=null){
  const mutate=delegatedOperation || ((name,params)=>rpc(token,name,params));
- if(Deno.env.get("CBTED_ALLOW_PAID_GENERATION")!=="true" && configuredRunId()!==s.run.id)throw Error("Paid model execution is disabled");
- const cap=Number(Deno.env.get("CBTED_MAX_PAID_STEPS_PER_RUN")||0);
- if(!Number.isInteger(cap)||cap<1||cap>200)throw Error("Set an explicit safe CBTED_MAX_PAID_STEPS_PER_RUN (1..200)");
- const attempted=s.steps.reduce((n,x)=>n+(x.attempt_number||0),0);
- if(s.run.id!==configuredRunId() && attempted>=cap)throw Error("Run reached its configured paid-operation cap");
  if(s.run.status==="completed"||s.run.status==="cancelled")throw Error("Run is closed");
  const planned=planFromState(s),states=Object.fromEntries(s.steps.map(x=>[x.step_key,x.status]));
  const approvals=latestDecisions(s.approvals);
@@ -390,6 +415,7 @@ async function executeOne(token,user,s,delegatedOperation=null){
  if(!["text","image"].includes(chosen.kind))return {executed:false,blocked:[{step:chosen.key,reason:"No configured backend adapter for "+chosen.kind+"; actual generation required"}]};
  if(["video_reviewer","release_auditor"].includes(chosen.agent))
    return {executed:false,blocked:[{step:chosen.key,reason:"Cannot honestly review actual audio/video without a media-inspection adapter"}]};
+ requireModelExecution(user,s,chosen);
  const actual=s.steps.find(x=>x.step_key===chosen.key);
  const other=s.steps.filter(x=>x.status==="passed");
  // Prompt engineer output is authoritative for each individual image.
@@ -549,7 +575,11 @@ async function delegatedNext(body){
 Deno.serve(async(request)=>{
  if(request.method==="OPTIONS")return json({},204);
  const path=new URL(request.url).pathname.split("/").pop();
- if(request.method==="GET"&&path==="health")return json({name:"CBTeD Orchestrator",status:"online",global_provider_execution_enabled:Deno.env.get("CBTED_ALLOW_PAID_GENERATION")==="true",provider_execution_enabled:Deno.env.get("CBTED_ALLOW_PAID_GENERATION")==="true" || Boolean(configuredRunId())});
+ if(request.method==="GET"&&path==="health"){
+  const global=Deno.env.get("CBTED_ALLOW_PAID_GENERATION")==="true";
+  return json({name:"CBTeD Orchestrator",status:"online",global_provider_execution_enabled:global,
+   provider_execution_enabled:global || Boolean(configuredRunId()),writing_execution_configured:Boolean(configuredWritingOwnerId()) && writingModelConfigured()});
+ }
  if(request.method!=="POST")return json({error:"POST required"},405);
  try{
 
