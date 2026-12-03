@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {readFileSync} from "node:fs";
-import {AGENTS,GATED_KINDS,buildPlan,authorisation,modelInstruction,parseImageSize,reviewPassed} from "../supabase/functions/_shared/production.mjs";
+import {AGENTS,GATED_KINDS,buildPlan,authorisation,modelInstruction,parseImageSize,reviewPassed,readEarlyVisualDraft} from "../supabase/functions/_shared/production.mjs";
 import {isLyricDraft,lyricEvidence,lyricReviewResult} from "../supabase/functions/_shared/lyric-review.mjs";
 
 test("explanation and planning cannot authorise generation",()=>{
@@ -302,6 +302,104 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
  assert.match(jointFallback.reason,/No reviewed lyric is eligible/);
  assert.equal(operations.at(-1).body.p_result,"failed");
  assert.equal(prompts.length,previousPromptCount+1,"A known failing version never reaches the ballots");
+});
+
+test("drafts a visual brief with the idea and carries it to the reviewed shot",async t=>{
+ const origin="https://visual-test.invalid";
+ const owner="20000000-0000-4000-8000-000000000001";
+ const project="20000000-0000-4000-8000-000000000002";
+ const runId="20000000-0000-4000-8000-000000000003";
+ const sourceVersion="20000000-0000-4000-8000-000000000004";
+ const env={SUPABASE_URL:origin,SUPABASE_PUBLISHABLE_KEY:"mock",OPENAI_API_KEY:"mock",CBTED_TEXT_MODEL:"mock",
+  CBTED_WRITING_API_OWNER_ID:owner,CBTED_MAX_PAID_STEPS_PER_RUN:"30"};
+ const previousDeno=globalThis.Deno;
+ let handler;
+ globalThis.Deno={env:{get:key=>env[key]},serve:callback=>{handler=callback;}};
+ t.after(()=>{globalThis.Deno=previousDeno;});
+
+ const run={id:runId,project_id:project,source_version_id:sourceVersion,workflow:"idea_to_publish",
+  intent:"execute",status:"running",instructions:"A person hears a voice from across the valley."};
+ const plan=buildPlan({workflow:run.workflow,intent:run.intent});
+ const steps=plan.steps.map(({key,sequence,...step})=>({
+  ...step,step_key:key,sequence_index:sequence,status:"pending",attempt_number:0,project_id:project,run_id:runId
+ }));
+ const idea=steps[0];
+ const draft="Frame the lone figure from behind in a wide shot, with low mist filling the valley.";
+ const concept="A woman has to decide whether to answer.";
+ const story="Storyboard moment #1 — a distant figure turns before answering.";
+ let reply={status:"complete",artifact:concept,reason:"",visual_draft:draft};
+ let supplyVisualRules=true;
+ const requests=[];
+ const modelRequests=[];
+ t.mock.method(globalThis,"fetch",async (input,options)=>{
+  const url=new URL(input);
+  const name=url.pathname.split("/").pop();
+  if(url.host==="api.openai.com"){
+   assert.equal(name,"responses");
+   modelRequests.push(JSON.parse(options.body));
+   return Response.json({id:"mock-text",status:"completed",output:[{content:[{type:"output_text",text:JSON.stringify(reply)}]}]});
+  }
+  assert.equal(url.origin,origin);
+  if(name==="user")return Response.json({id:owner});
+  if(name==="production_runs")return Response.json([run]);
+  if(name==="production_steps")return Response.json(steps);
+  if(["production_approvals","production_step_attempts","project_rules"].includes(name))return Response.json([]);
+  if(name==="source_versions")return Response.json([{id:sourceVersion,content:"She nearly calls out."}]);
+  if(name==="cbted-mcp"){
+   const {studio}=JSON.parse(options.body).params.arguments;
+   const documents=["core/CBTeD_Workflow.md"];
+   if(studio==="visual" && supplyVisualRules)documents.push("visual/Visual_Studio.md","visual/sources/Image_Generation_Workflow.md","visual/Visual_Studio_Operating_Procedure.md");
+   return Response.json({result:{structuredContent:{documents:documents.map(path=>({path,sha:"mock",content:"Test rules"}))}}});
+  }
+  assert.ok(["cbted_claim_production_step","cbted_finish_production_step"].includes(name),url.href);
+  const body=JSON.parse(options.body);
+  requests.push({name,body});
+  if(name==="cbted_finish_production_step"){
+   const step=steps.find(row=>row.step_key===body.p_step);
+   Object.assign(step,{status:body.p_result,output_text:body.p_text,evidence:body.p_evidence});
+  }
+  return Response.json(true);
+ });
+ const entrypoint=new URL("../supabase/functions/cbted-orchestrator/index.ts",import.meta.url);
+ const shared=new URL("../_shared/",entrypoint);
+ const script=readFileSync(entrypoint,"utf8").replaceAll('from "../_shared/', 'from "'+shared.href);
+ await import("data:text/javascript;base64,"+Buffer.from(script).toString("base64")+"#early-visual");
+ const execute=()=>handler(new Request(origin+"/functions/v1/cbted-orchestrator/execute-next",{
+  method:"POST",headers:{authorization:"Bearer mock-user"},body:JSON.stringify({run_id:runId})
+ }));
+
+ assert.equal((await (await execute()).json()).step,"idea_develop");
+ assert.equal(modelRequests.length,1);
+ assert.ok(modelRequests[0].text.format.schema.required.includes("visual_draft"));
+ assert.match(modelRequests[0].input[0].content[0].text,/provisional picture prompt sketches/);
+ assert.equal(idea.output_text,concept);
+ assert.deepEqual(idea.evidence.early_visual_draft,{state:"draft",source_version_id:sourceVersion,text:draft});
+ assert.deepEqual(requests.map(({body})=>body.p_step),["idea_develop","idea_develop"]);
+ assert.equal(steps.find(step=>step.step_key==="visual_prompt_1").status,"pending");
+ assert.equal(readEarlyVisualDraft({...run,source_version_id:"new-version"},steps),null);
+ assert.equal(readEarlyVisualDraft({...run,project_id:"another-project"},steps),null);
+
+ assert.equal((await (await execute()).json()).step,"idea_critique");
+ assert.doesNotMatch(modelRequests.at(-1).input[0].content[0].text,/low mist/);
+ env.CBTED_ALLOW_PAID_GENERATION="true";
+ for(const step of steps.slice(1,steps.findIndex(step=>step.step_key==="visual_prompt_1")))step.status="passed";
+ steps.find(step=>step.step_key==="story_storyboard").output_text=story;
+ reply={status:"complete",artifact:(story+" ").repeat(5),reason:""};
+ assert.equal((await (await execute()).json()).step,"visual_prompt_1");
+ const picturePrompt=modelRequests.at(-1).input[0].content[0].text;
+ assert.ok(picturePrompt.includes(draft));
+ assert.ok(picturePrompt.includes(story));
+ assert.match(picturePrompt,/The reviewed sources decide the final standalone prompt/);
+ const pending=await (await execute()).json();
+ assert.equal(pending.executed,false);
+ assert.match(pending.blocked.find(item=>item.step==="visual_generate_1").reason,/approval/);
+
+ supplyVisualRules=false;
+ idea.status="pending";
+ reply={status:"complete",artifact:concept,reason:""};
+ assert.equal((await (await execute()).json()).step,"idea_develop");
+ assert.ok(!modelRequests.at(-1).text.format.schema.required.includes("visual_draft"));
+ assert.equal(readEarlyVisualDraft(run,steps),null);
 });
 
 test("orchestrator uses the shared checks and blocks unbuilt publishing",()=>{

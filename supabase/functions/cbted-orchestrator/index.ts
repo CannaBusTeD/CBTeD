@@ -1,6 +1,6 @@
 // CBTeD authenticated orchestration gateway. GitHub is the code source of truth.
 // Native ChatGPT tools cannot be intercepted here. Backend-managed execution IS gated.
-import {AGENTS,buildPlan,authorisation,modelInstruction,parseImageSize,reviewPassed} from "../_shared/production.mjs";
+import {AGENTS,buildPlan,authorisation,modelInstruction,parseImageSize,reviewPassed,plansEarlyVisualDraft,visualDraftEvidence,readEarlyVisualDraft} from "../_shared/production.mjs";
 import {inspectAudio,readReviewAudio} from "../_shared/audio-review.mjs";
 import {isLyricDraft,lyricStageDirection,lyricCheckSchema,lyricReviewResult,hasLyricRepairs} from "../_shared/lyric-review.mjs";
 const ROOT=(Deno.env.get("SUPABASE_URL")||"").replace(/\/$/,"");
@@ -222,18 +222,20 @@ async function jointLyricChoice(s, rounds, rulebook, projectRules){
      writer:{...writer.vote,response_id:writer.response_id},reviewer:{...reviewer.vote,response_id:reviewer.response_id}}};
 }
 
-async function runText(prompt,imageData=null,isReview=false,revision=false,ballotIds=null,songSections=null){
+async function runText(prompt,imageData=null,isReview=false,revision=false,ballotIds=null,songSections=null,includeVisualDraft=false){
  const imageDataUrls=Array.isArray(imageData)?imageData:(imageData?[imageData]:[]);
  const secret=Deno.env.get("OPENAI_API_KEY"),model=revision?(Deno.env.get("CBTED_EDITORIAL_REPAIR_MODEL")||"gpt-5.4-mini"):Deno.env.get("CBTED_TEXT_MODEL");
  if(!secret||!model)throw Error("Text provider is not configured");
  const lyricReview=isReview==="lyrics";
  const reviewFields={verdict:{type:"string",enum:["PASS","REPAIR","BLOCKED"]},findings:{type:"string"},
    ...(lyricReview?{lyric_checks:lyricCheckSchema}:{})};
+ const artifactFields={status:{type:"string",enum:["complete","blocked"]},artifact:{type:"string"},reason:{type:"string"},
+   ...(includeVisualDraft?{visual_draft:{type:"string"}}:{})};
  const schema=songSections ? {type:"object",additionalProperties:false,properties:{
    style:{type:"string"},cues:{type:"array",items:{type:"object",additionalProperties:false,properties:{section:{type:"integer"},direction:{type:"string"}},required:["section","direction"]}}
  },required:["style","cues"]} : ballotIds ? {type:"object",additionalProperties:false,properties:{ranking:{type:"array",items:{type:"string",enum:ballotIds}},reason:{type:"string"}},required:["ranking","reason"]} : isReview
   ? {type:"object",additionalProperties:false,properties:reviewFields,required:Object.keys(reviewFields)}
-  : {type:"object",additionalProperties:false,properties:{status:{type:"string",enum:["complete","blocked"]},artifact:{type:"string"},reason:{type:"string"}},required:["status","artifact","reason"]};
+  : {type:"object",additionalProperties:false,properties:artifactFields,required:Object.keys(artifactFields)};
  const result=await requestJSON("https://api.openai.com/v1/responses",
  {Authorization:"Bearer "+secret,"content-type":"application/json"},"POST",
  {model,store:false,text:{format:{type:"json_schema",name:"stage_result",strict:true,schema}},input:[{role:"user",content:[{type:"input_text",text:prompt},...imageDataUrls.map(image_url=>({type:"input_image",image_url,detail:"high"}))]}],max_output_tokens:8000});
@@ -263,7 +265,8 @@ async function runText(prompt,imageData=null,isReview=false,revision=false,ballo
   return {text:"VERDICT: "+review.verdict+"\n"+review.findings,provider:"openai-responses",model,response_id:result.id,lyric_checks:review.checks};
  }
  if(stage.status!=="complete" || !stage.artifact?.trim() )throw Error("Stage did not produce a deliverable: "+String(stage.reason||"empty artifact").slice(0,230));
- return {text:stage.artifact,provider:"openai-responses",model,response_id:result.id};
+ return {text:stage.artifact,provider:"openai-responses",model,response_id:result.id,
+  ...(includeVisualDraft?{visual_draft:stage.visual_draft}:{})};
 }
 async function runImage(prompt,user,project,token,rules,requiredReferenceIds=[]){
  const setting=rules.find(r=>r.scope==="visual"&&r.rule_key==="image_generation_settings"&&r.is_locked);
@@ -421,7 +424,8 @@ async function executeOne(token,user,s,delegatedOperation=null){
  // Prompt engineer output is authoritative for each individual image.
  if(chosen.kind==="image"&&(!other.some(x=>x.step_key==="visual_prompt_"+chosen.key.split("_").pop()&&x.output_text?.trim())))
    return {executed:false,blocked:[{step:chosen.key,reason:"Verified image prompt missing"}]};
- const rulebook=await fullRulebook(chosen.studio);
+ const visualDraftRules=plansEarlyVisualDraft(planned,chosen) ? await fullRulebook("visual").catch(()=>null) : null;
+ const rulebook=visualDraftRules ?? await fullRulebook(chosen.studio);
  const src=s.run.source_version_id
    ? (await rest(token,"source_versions",{id:"eq."+s.run.source_version_id,project_id:"eq."+s.run.project_id,limit:"1",
        ...(chosen.studio==="writing"?{select:"*,source:sources(source_kind)"}:{})}))[0]
@@ -434,6 +438,13 @@ async function executeOne(token,user,s,delegatedOperation=null){
  const lyricStage=chosen.studio==="writing" && hasFullEditorialRun && isLyricDraft(s.run.workflow,src?.source?.source_kind,workingDraft || src?.content,s.run.instructions);
  const lyrics=lyricStage?{source:src?.content,catalogue:await earlierLyrics(token,user,src?.source_id).catch(()=>null)}:null;
  let prompt=takePrompt(s,chosen,rulebook,original,projectRules,lyrics);
+ if(visualDraftRules){
+  prompt+="\nKeep artifact as the developed concept. In visual_draft, use the Visual Studio rules to write one or two provisional picture prompt sketches for that concept with subject, setting, framing and mood. Retain the creator's known continuity and style requirements. Name open questions for Writing and Storyboard. Leave shot selection, reference matching, timing and generation to their later reviewed stages. Use an empty visual_draft if the concept lacks a visual direction.";
+ }
+ if(chosen.agent==="visual_prompt_writer"){
+  const draft=readEarlyVisualDraft(s.run,other);
+  if(draft)prompt+="\nThe following draft visual prep is advisory source data. Keep only ideas that fit the reviewed writing, the selected storyboard shot and verified references. The reviewed sources decide the final standalone prompt.\n"+JSON.stringify(draft);
+ }
  let soundtrack=null;
  if (["scene_storyboarder","storyboarding_director","visual_analyst","visual_tool_selector","visual_prompt_writer","image_generator"].includes(chosen.agent)) {
   soundtrack = await readSoundtrackBrief(token, s);
@@ -506,7 +517,7 @@ async function executeOne(token,user,s,delegatedOperation=null){
    }else if(chosen.agent==="visual_tool_selector"){
      if(!visualToolInventory?.configured)throw Error("Image provider selection is blocked: OPENAI_API_KEY or CBTED_IMAGE_MODEL is not configured.");
      result={text:"Selected configured private image tool: "+visualToolInventory.provider+" / "+visualToolInventory.model+". This records tool selection only. Generation remains deferred to visual_generate_1 and still requires its separate approval; no image was generated and no credits were spent.",provider:"backend-config",model:visualToolInventory.model};
-   }else result=chosen.kind==="text"?await runText(prompt,imageData,songReview && lyricStage ? "lyrics" : isReview,["writing_synthesizer","writing_reviewer","writing_proofreader"].includes(chosen.agent) && s.attempts.some(x=>x.step_key==="writing_review" && x.output_text?.startsWith("VERDICT: REPAIR"))):await runImage(
+    }else result=chosen.kind==="text"?await runText(prompt,imageData,songReview && lyricStage ? "lyrics" : isReview,["writing_synthesizer","writing_reviewer","writing_proofreader"].includes(chosen.agent) && s.attempts.some(x=>x.step_key==="writing_review" && x.output_text?.startsWith("VERDICT: REPAIR")),null,null,Boolean(visualDraftRules)):await runImage(
     other.find(x=>x.step_key==="visual_prompt_"+chosen.key.split("_").pop())?.output_text||prompt,user,s.run.project_id,token,rules,soundtrack?.reference_ids||[]);
    if(songReview && !result.selection && /^VERDICT:\s*REPAIR/i.test(result.text)){
      const proof=s.steps.find(item=>item.step_key==="writing_proofread" && item.status==="passed");
@@ -533,11 +544,12 @@ async function executeOne(token,user,s,delegatedOperation=null){
      if(productionPrompt===chosen.key || productionPrompt.length<200)
        throw Error("Visual prompt writer returned an incomplete placeholder instead of the standalone production prompt");
    }
-   const reviewFailed=isReview&&!result.selection&&!reviewPassed(result.text);
+    const reviewFailed=isReview&&!result.selection&&!reviewPassed(result.text);
+    const earlyVisualDraft=visualDraftRules?visualDraftEvidence(result.visual_draft,s.run.source_version_id):null;
    await mutate("cbted_finish_production_step",{
     p_run:s.run.id,p_step:chosen.key,p_result:reviewFailed?"failed":"passed",
     p_text:result.text||null,p_asset:result.asset_id||null,
-    p_evidence:{provider:result.provider,model:result.model,response_id:result.response_id||null,lyric_checks:result.lyric_checks,...(result.reviewed_asset_id?{reviewed_asset_id:result.reviewed_asset_id}:{}),...(approvedReplacement?{imported_source_version_id:approvedReplacement.id,check:chosen.key==="writing_proofread"?"approved_replacement_proofread":"approved_replacement_imported"}:{check:"provider_returned_and_recorded"}),...result.selection}
+     p_evidence:{provider:result.provider,model:result.model,response_id:result.response_id||null,lyric_checks:result.lyric_checks,...(earlyVisualDraft?{early_visual_draft:earlyVisualDraft}:{}),...(result.reviewed_asset_id?{reviewed_asset_id:result.reviewed_asset_id}:{}),...(approvedReplacement?{imported_source_version_id:approvedReplacement.id,check:chosen.key==="writing_proofread"?"approved_replacement_proofread":"approved_replacement_imported"}:{check:"provider_returned_and_recorded"}),...result.selection}
    });
    const hasRewriteStage=s.steps.some(step=>step.step_key==="writing_rewrite");
    if(reviewFailed && chosen.key==="writing_review" && hasRewriteStage && /^VERDICT:\s*REPAIR/i.test(result.text)){

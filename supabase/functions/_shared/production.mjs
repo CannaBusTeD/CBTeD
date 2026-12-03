@@ -157,3 +157,21 @@ export function modelInstruction(step,masterRules,projectRules,original,priorRes
   if(payload.length>180000)throw Error("Authoritative context exceeds the configured limit; split or archive project inputs without silently truncating rules");
   return payload;
 }
+
+export function plansEarlyVisualDraft(plan, step){
+  return step.key==="idea_develop" && plan.steps.some(candidate=>candidate.agent==="visual_prompt_writer");
+}
+
+export function visualDraftEvidence(text, sourceVersionId){
+  const draft=typeof text==="string" ? text.trim() : "";
+  if(!draft || draft.length>4000)return null;
+  return {state:"draft",source_version_id:sourceVersionId || null,text:draft};
+}
+
+export function readEarlyVisualDraft(run, steps){
+  const idea=steps.find(step=>step.step_key==="idea_develop" && step.status==="passed" &&
+    step.run_id===run.id && step.project_id===run.project_id);
+  const draft=idea?.evidence?.early_visual_draft;
+  if(draft?.state!=="draft" || draft.source_version_id!==(run.source_version_id || null))return null;
+  return visualDraftEvidence(draft.text,draft.source_version_id)?.text ?? null;
+}

@@ -26,6 +26,8 @@ One run takes an idea all the way to the platforms, in this order:
 6. Video: for each clip: generate (approval) > review, then `animation_assembly` (approval) and `release_audit`.
 7. Publish: `publish_plan` (per-platform titles, descriptions, privacy, schedule, AI disclosure) > `publish_send` (approval) > `publish_verify`.
 
+For runs with a visual branch, Idea Development drafts picture prompt sketches in the same text request as the concept. The sketches are stored as draft evidence beside the developing idea and are available while Writing continues. The image prompt writer consults sketches from the same run and source version once the reviewed storyboard is ready. The reviewed writing, selected shot and verified references govern the production prompt. Media generation still uses its existing approval.
+
 It does not generate music. Existing workflows are unchanged.
 `publish_send` uses the new step kind `publish` in the new studio `publish`. Like media, it always needs its own approval.
 Until the publishing service exists, publishing fails closed in three places: the orchestrator refuses to run `publish_send` or `publish_verify`; its external finish route refuses to mark a publish stage passed; and `cbted_finish_production_step` refuses `passed` for any publish stage, whoever calls it.
