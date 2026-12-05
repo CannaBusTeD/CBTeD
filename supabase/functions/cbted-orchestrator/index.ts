@@ -362,7 +362,12 @@ async function reviewSoundtrack(token,s,step,rulebook,projectRules){
  return inspectAudio({audio,brief,rules:rulebook+"\n"+projectRules,assetId:asset.id,model:Deno.env.get("CBTED_AUDIO_REVIEW_MODEL")||"gpt-audio-1.5",request:body=>requestJSON("https://api.openai.com/v1/chat/completions",{Authorization:"Bearer "+secret,"content-type":"application/json"},"POST",body)});
 }
 async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
- const mutate=delegatedOperation || ((name,params)=>rpc(token,automatic && name==="cbted_claim_production_step" ? "cbted_claim_automatic_text" : name,params));
+ const mutate=delegatedOperation || ((name,params)=>{
+   const {expected_attempt,...body}=params;
+   return automatic && name==="cbted_claim_production_step"
+     ? rpc(token,"cbted_claim_automatic_text",{...body,p_expected_attempt:expected_attempt})
+     : rpc(token,name,body);
+ });
  if(s.run.status==="completed"||s.run.status==="cancelled")throw Error("Run is closed");
  const planned=planFromState(s),states=Object.fromEntries(s.steps.map(x=>[x.step_key,x.status]));
  const approvals=latestDecisions(s.approvals);
@@ -501,7 +506,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
    const input={...s,steps:s.steps.map(item=>item.step_key==="writing_rewrite"?{...item,output_text:src.content}:item)};
    prompt=takePrompt(input,chosen,rulebook,original,projectRules,lyrics,writingSource);
  }
- await mutate("cbted_claim_production_step",{p_run:s.run.id,p_step:chosen.key});
+ await mutate("cbted_claim_production_step",{p_run:s.run.id,p_step:chosen.key,expected_attempt:actual.attempt_number});
  let finishing=false;
  try{
    let result;
@@ -611,7 +616,7 @@ async function delegatedNext(body){
  async function mutate(name,params){
   if(params.p_run!==runId)throw Error("Mismatched run");
   const step=params.p_step;
-  if(name==="cbted_claim_production_step"){ticket=await operation({p_action:"claim",p_step:step});return;}
+  if(name==="cbted_claim_production_step"){ticket=await operation({p_action:"claim",p_step:step,p_evidence:{expected_attempt:params.expected_attempt}});return;}
   if(name==="cbted_finish_production_step")return operation({p_action:"finish",p_step:step,p_ticket:ticket,p_result:params.p_result,p_text:params.p_text||null,p_evidence:params.p_evidence});
   if(name==="cbted_retry_production_step"){await operation({p_action:"retry",p_step:step});return;}
   throw Error("Unsupported operation");

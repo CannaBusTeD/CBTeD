@@ -59,16 +59,17 @@ RETURNS text LANGUAGE sql IMMUTABLE SET search_path TO '' AS $$
 $$;
 REVOKE ALL ON FUNCTION public.cbted_automatic_section(text) FROM PUBLIC,anon,authenticated;
 
-CREATE FUNCTION public.cbted_claim_automatic_text(p_run uuid, p_step text)
+CREATE FUNCTION public.cbted_claim_automatic_text(p_run uuid, p_step text, p_expected_attempt integer DEFAULT NULL)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
-DECLARE prefs jsonb; next_step text; next_kind text; section text;
+DECLARE prefs jsonb; next_step text; next_kind text; current_attempt int; section text;
 BEGIN
   SELECT r.studio_automation INTO prefs FROM public.production_runs r JOIN public.projects p ON p.id=r.project_id
   WHERE r.id=p_run AND p.owner_id=auth.uid() FOR UPDATE OF r;
   IF NOT FOUND THEN RAISE EXCEPTION 'Owned production run required'; END IF;
-  SELECT step_key,kind INTO next_step,next_kind FROM public.production_steps WHERE run_id=p_run
+  SELECT step_key,kind,attempt_number INTO next_step,next_kind,current_attempt FROM public.production_steps WHERE run_id=p_run
     AND status IN ('pending','failed','in_progress') ORDER BY sequence_index LIMIT 1;
-  IF next_step IS DISTINCT FROM p_step OR next_kind IS DISTINCT FROM 'text' THEN
+  IF next_step IS DISTINCT FROM p_step OR next_kind IS DISTINCT FROM 'text'
+     OR p_expected_attempt IS NOT NULL AND current_attempt<>p_expected_attempt THEN
     RAISE EXCEPTION 'The next canonical text stage has changed';
   END IF;
   section:=public.cbted_automatic_section(p_step);
@@ -77,8 +78,8 @@ BEGIN
   END IF;
   RETURN public.cbted_claim_production_step(p_run,p_step);
 END $$;
-REVOKE ALL ON FUNCTION public.cbted_claim_automatic_text(uuid,text) FROM PUBLIC,anon;
-GRANT EXECUTE ON FUNCTION public.cbted_claim_automatic_text(uuid,text) TO authenticated;
+REVOKE ALL ON FUNCTION public.cbted_claim_automatic_text(uuid,text,integer) FROM PUBLIC,anon;
+GRANT EXECUTE ON FUNCTION public.cbted_claim_automatic_text(uuid,text,integer) TO authenticated;
 
 -- Called inside the claim's finish or the owner's explicit retry transaction.
 CREATE FUNCTION public.cbted_reopen_creative_revision(p_run uuid,p_review text)
@@ -223,7 +224,7 @@ BEGIN
      UPDATE public.production_runs SET status='active' WHERE id=p_run;
      RETURN jsonb_build_object('step',p_step,'status','pending','creative_revision_reopened',true);
    END IF;
-   IF public.cbted_reopen_creative_revision(p_run,p_step) THEN
+   IF p_evidence ? 'creative_candidate' AND public.cbted_reopen_creative_revision(p_run,p_step) THEN
      RETURN jsonb_build_object('step',p_step,'status','failed','run_completed',false,'creative_revision_reopened',true);
    END IF;
    IF public.cbted_queue_native_visual_repair(p_run,p_step,true) THEN
@@ -252,7 +253,7 @@ BEGIN
  PERFORM set_config('request.jwt.claims',jsonb_build_object('sub',g.owner_id,'role','authenticated')::text,true);
  IF p_action='claim' THEN
   IF g.claim_ticket IS NOT NULL AND EXISTS (SELECT 1 FROM public.production_steps WHERE run_id=p_run AND step_key=g.claimed_step AND status='in_progress') THEN RAISE EXCEPTION 'Stage already claimed'; END IF;
-  PERFORM public.cbted_claim_automatic_text(p_run,p_step);
+  PERFORM public.cbted_claim_automatic_text(p_run,p_step,(p_evidence->>'expected_attempt')::int);
   ticket:=gen_random_uuid(); UPDATE public.cbted_run_delegations SET claimed_step=p_step,claim_ticket=ticket,claimed_at=now() WHERE run_id=p_run;
   RETURN to_jsonb(ticket);
  ELSIF p_action='finish' THEN
