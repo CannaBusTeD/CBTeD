@@ -12,7 +12,7 @@ const lyric = "[Verse 1]\nI stayed till the windows turned black.\nThe bus carri
 const critique = "“One empty seat was enough” gives the refrain a concrete turn. Let the first verse show what changed.";
 const modelResponse = artifact => Response.json({
   id: "response-fixture", status: "completed",
-  output: [{ content: [{ type: "output_text", text: JSON.stringify({ status: "complete", artifact, reason: "" }) }] }],
+  output: [{ content: [{ type: "output_text", text: JSON.stringify(typeof artifact === "string" ? { status: "complete", artifact, reason: "" } : artifact) }] }],
 });
 const env = new Map([
   ["SUPABASE_URL", "https://cbted.test"], ["SUPABASE_ANON_KEY", "fixture-key"],
@@ -100,7 +100,7 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
 }
 
 test("an ideas-only version commissions a new draft and the critic receives its exact saved text", async t => {
-  const { call, steps, prompts } = await harness(t, { outputs: [lyric, critique] });
+  const { call, steps, prompts } = await harness(t, { outputs: [lyric, { verdict: "PASS", findings: critique }] });
   assert.equal((await call()).body.step, "writing_draft");
   assert.match(prompts[0], /"commissioned_original":true/);
   assert.ok(prompts[0].includes(ideas));
@@ -109,7 +109,7 @@ test("an ideas-only version commissions a new draft and the critic receives its 
   assert.equal(steps[0].output_text, lyric);
   assert.equal((await call()).body.step, "writing_critique");
   assert.ok(prompts[1].includes("BEGIN EXACT MANUSCRIPT\n" + lyric + "\nEND EXACT MANUSCRIPT"));
-  assert.equal(steps[1].output_text, critique);
+  assert.equal(steps[1].output_text, "VERDICT: PASS\n" + critique);
 });
 
 test("a provider label fails the draft and leaves the critic pending", async t => {

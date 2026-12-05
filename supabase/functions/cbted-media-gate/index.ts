@@ -145,9 +145,30 @@ async function prepare(user,body){
  const decision=assess(draft);
  const row={...draft,quote_fingerprint:await fingerprint(draft),
   status:decision.status,approval_required:decision.approvalRequired,approval_reason:decision.reason};
- const saved=(await db("cbted_media_jobs","POST",{},row))?.[0];
+ let saved, inserted=false;
+ if(body.studio_suno_handoff===true){
+  if(spec.provider!=="suno" || spec.kind!=="audio" || !draft.run_id || draft.step_key!=="audio_generate" || quote.quote_credits!==null)
+   throw Error("Automatic Suno handoff requires the canonical song stage and its own quote");
+  const digest=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(
+   JSON.stringify(["studio-suno-handoff-v1",user,projectId,draft.run_id,draft.step_key]))));
+  const hex=Array.from(digest.slice(0,16),byte=>byte.toString(16).padStart(2,"0")).join("");
+  const id=hex.slice(0,8)+"-"+hex.slice(8,12)+"-5"+hex.slice(13,16)+"-a"+hex.slice(17,20)+"-"+hex.slice(20,32);
+  const read=async()=>(await db("cbted_media_jobs","GET",{id:"eq."+id,owner_id:"eq."+user,limit:"1"}))?.[0];
+  saved=await read();
+  if(!saved){
+   try { saved=(await db("cbted_media_jobs","POST",{},{...row,id}))?.[0]; inserted=Boolean(saved); }
+   catch(error){ saved=await read(); if(!saved)throw error; }
+  }
+  if(saved?.project_id!==projectId || saved.run_id!==draft.run_id || saved.provider!==spec.provider ||
+     saved.kind!==spec.kind || saved.step_key!==draft.step_key || saved.model!==spec.model || saved.prompt!==spec.prompt)
+   throw Error("Studio found a different saved Suno handoff for this run");
+ } else {
+  saved=(await db("cbted_media_jobs","POST",{},row))?.[0];
+  inserted=Boolean(saved);
+ }
+
  if(!saved?.id)throw Error("Failed to register media generation");
- await audit(user,saved.id,"prepared",{provider:spec.provider,estimated_credits:quote.quote_credits,approval_required:decision.approvalRequired});
+ if(inserted)await audit(user,saved.id,"prepared",{provider:spec.provider,estimated_credits:quote.quote_credits,approval_required:decision.approvalRequired});
  return {job:saved,credit_decision:decision,executed:false};
 }
 async function requote(user,body){

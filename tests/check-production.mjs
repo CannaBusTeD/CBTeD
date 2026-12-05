@@ -233,8 +233,10 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
   }
   if(path==="cbted-mcp")return Response.json({result:{structuredContent:{documents:["core/CBTeD_Workflow.md","writing/Writing_Studio.md","writing/Lyric_Master.md"].map(path=>({path,sha:"mock",content:"Test rules"}))}}});
   assert.ok(path.startsWith("cbted_"),url.href);
-  operations.push({path,body:JSON.parse(options.body)});
-  return Response.json(true);
+  const body=JSON.parse(options.body);
+  operations.push({path,body});
+  return Response.json({creative_revision_reopened:path==="cbted_finish_production_step" && body.p_result==="failed"});
+
  });
  // The deploy runner can have a Node version without native .ts imports.
  const entrypoint=new URL("../supabase/functions/cbted-orchestrator/index.ts",import.meta.url);
@@ -259,7 +261,7 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
 
  const repaired=await (await execute()).json();
  assert.equal(repaired.revision_cycle_reopened,true,JSON.stringify(repaired));
- assert.deepEqual(operations.map(operation=>operation.path),["cbted_claim_production_step","cbted_finish_production_step","cbted_retry_production_step"]);
+ assert.deepEqual(operations.map(operation=>operation.path),["cbted_claim_production_step","cbted_finish_production_step"]);
  const failure=operations[1].body;
  assert.equal(failure.p_result,"failed");
  assert.match(failure.p_text,/^VERDICT: REPAIR\n[\s\S]*Name it once at impact/);
@@ -278,12 +280,13 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
  ];
  reviewStep.attempt_number=1;
  operations.length=0;
- const rewrite=steps.find(step=>step.step_key==="writing_rewrite");
+ const rewrite=steps.find(step=>step.step_key==="writing_draft");
  rewrite.status="pending";
+ rewrite.evidence={creative_revision:{number:1,reviewer:"editor",artifact:crowdedLyric,findings:failure.p_text}};
  proofStep.status="pending";
  const cleanLyric=`[Verse]\nIt slipped while you were turning.\nThe bowl broke on the step.\n\n[Chorus]\nLeave the porch light on.`;
  modelReply={status:"complete",artifact:cleanLyric,reason:""};
- assert.equal((await (await execute()).json()).step,"writing_rewrite");
+ assert.equal((await (await execute()).json()).step,"writing_draft");
  assert.ok(prompts.at(-1).text.includes(crowdedLyric));
  assert.match(prompts.at(-1).text,/Name it once at impact/);
 
@@ -306,11 +309,10 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
   {step_key:"writing_proofread",recorded_at:"2026-08-01T09:00:00Z",status:"passed",output_text:crowdedLyric}
  ];
  modelReply=reviewReply;
- const jointFallback=await (await execute()).json();
- assert.equal(jointFallback.revision_cycle_reopened,false);
- assert.match(jointFallback.reason,/No reviewed lyric is eligible/);
+ const repeat=await (await execute()).json();
+ assert.equal(repeat.revision_cycle_reopened,true);
  assert.equal(operations.at(-1).body.p_result,"failed");
- assert.equal(prompts.length,previousPromptCount+1,"A known failing version never reaches the ballots");
+ assert.equal(prompts.length,previousPromptCount+1,"The scoring fallback cannot run before ten rewrites");
 });
 
 test("drafts a visual brief with the idea and carries it to the reviewed shot",async t=>{
@@ -388,6 +390,7 @@ test("drafts a visual brief with the idea and carries it to the reviewed shot",a
  assert.equal(readEarlyVisualDraft({...run,source_version_id:"new-version"},steps),null);
  assert.equal(readEarlyVisualDraft({...run,project_id:"another-project"},steps),null);
 
+ reply={verdict:"PASS",findings:"The actual developed concept fits the brief."};
  assert.equal((await (await execute()).json()).step,"idea_critique");
  assert.doesNotMatch(modelRequests.at(-1).input[0].content[0].text,/low mist/);
  env.CBTED_ALLOW_PAID_GENERATION="true";
