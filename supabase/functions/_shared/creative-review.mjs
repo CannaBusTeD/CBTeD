@@ -126,6 +126,35 @@ export function reviewerPrompt(base, direction, artifact) {
   return base + "\n\n" + direction + independentVerdict + "\n\nEXACT WORK UNDER REVIEW\n" + artifact;
 }
 
+export async function reviewWritingCandidate({ prompt, artifact, review }) {
+  const directions = {
+    critic: "Act as the independent critic. Review meaning, structure, repetition, contemporary register and sung cadence on the exact manuscript. Cite material faults.",
+    editor: "Act as the independent editor. Assess the complete exact manuscript against the brief and every locked requirement. Check sung flow, breath, stress, register and deliberate returns.",
+  };
+  const completed = await Promise.allSettled(Object.values(directions).map(direction =>
+    review(reviewerPrompt(prompt, direction, artifact)),
+  ));
+  const results = completed.map(receipt => receipt.status === "fulfilled" ? receipt.value : null);
+  const [critic, editor] = results;
+  const reviews = {
+    critic: critic?.text ?? null,
+    critic_response_id: critic?.response_id ?? null,
+    critic_lyric_checks: critic?.lyric_checks ?? null,
+    editor: editor?.text ?? null,
+    editor_response_id: editor?.response_id ?? null,
+    editor_lyric_checks: editor?.lyric_checks ?? null,
+  };
+  const verdicts = results.map(result => result?.text?.match(/^VERDICT: (PASS|REPAIR)\b/)?.[1]);
+  const verdict = verdicts.includes(undefined) ? "BLOCKED" : verdicts.includes("REPAIR") ? "REPAIR" : "PASS";
+  const missing = "No completed verdict was received.";
+  const findings = "VERDICT: " + verdict + "\n\nCritic\n" + (critic?.text ?? missing) +
+    "\n\nEditor\n" + (editor?.text ?? missing);
+  return {
+    ...(critic ?? editor ?? {}), text: findings, findings, reviews,
+    rejected: verdict !== "PASS", reviewer: "critic and editor",
+  };
+}
+
 export async function reviewStageArtifact({ step, prompt, result, review, images }) {
   const criteria = stageCriteria[step];
   if (!criteria) return result;

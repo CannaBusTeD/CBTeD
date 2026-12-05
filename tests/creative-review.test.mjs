@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { reviewStageArtifact, scoreRewrites } from "../supabase/functions/_shared/creative-review.mjs";
+import { reviewStageArtifact, reviewWritingCandidate, scoreRewrites } from "../supabase/functions/_shared/creative-review.mjs";
 
 const version = number => ({
   writer: "writing_draft", step: "writing_draft", attempt: number + 1, number, artifact: "Exact draft " + number,
@@ -111,4 +111,45 @@ test("a motion critic rejection returns the actual work with both exact assessme
   assert.equal(result.text, "Tilt down to the shoes");
   assert.match(result.findings, /The tilt exceeds the shot duration/);
   assert.match(result.findings, /The action and subject match the reference/);
+});
+
+test("the exact Writing candidate passes only after independent critic and editor agreement", async () => {
+  const artifact = "The same private fixture manuscript.";
+  const calls = [];
+  const result = await reviewWritingCandidate({
+    prompt: "Preserve the approved brief.", artifact,
+    review: async prompt => {
+      calls.push(prompt);
+      assert.ok(prompt.endsWith(artifact));
+      return { text: "VERDICT: PASS\nIndependent finding", response_id: "review-" + calls.length };
+    },
+  });
+  assert.equal(calls.length, 2);
+  assert.match(calls[0], /independent critic/);
+  assert.match(calls[1], /independent editor/);
+  assert.match(result.text, /^VERDICT: PASS/);
+  assert.equal(result.reviews.critic_response_id, "review-1");
+  assert.equal(result.reviews.editor_response_id, "review-2");
+});
+
+test("a Writing rejection preserves both assessments and an incomplete review blocks selection", async () => {
+  const input = { prompt: "The brief.", artifact: "An exact candidate." };
+  const rejection = await reviewWritingCandidate({
+    ...input, review: async prompt => prompt.includes("independent critic")
+      ? { text: "VERDICT: PASS\nThe action carries the meaning." }
+      : { text: "VERDICT: REPAIR\nRevise the repeated opening." },
+  });
+  assert.equal(rejection.rejected, true);
+  assert.match(rejection.findings, /^VERDICT: REPAIR/);
+  assert.match(rejection.findings, /action carries the meaning/);
+  assert.match(rejection.findings, /repeated opening/);
+  const incomplete = await reviewWritingCandidate({
+    ...input, review: async prompt => {
+      if (prompt.includes("independent editor")) throw Error("No receipt");
+      return { text: "VERDICT: REPAIR\nRevise the repeated opening.", response_id: "critic-only" };
+    },
+  });
+  assert.match(incomplete.findings, /^VERDICT: BLOCKED/);
+  assert.equal(incomplete.reviews.critic_response_id, "critic-only");
+  assert.equal(incomplete.reviews.editor_response_id, null);
 });

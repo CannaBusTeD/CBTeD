@@ -4,7 +4,7 @@ import {AGENTS,buildPlan,authorisation,modelInstruction,parseImageSize,reviewPas
 import {inspectAudio,readReviewAudio} from "../_shared/audio-review.mjs";
 import {isLyricDraft,lyricStageDirection,lyricCheckSchema,lyricReviewResult} from "../_shared/lyric-review.mjs";
 import {requireWritingArtifact,resolveWritingSource} from "../_shared/writing-handoff.mjs";
-import {creativeCandidate,REWRITE_LIMIT,reviewDirection,reviewerPrompt,reviewStageArtifact,revisionInput,scoreRewrites} from "../_shared/creative-review.mjs";
+import {creativeCandidate,REWRITE_LIMIT,reviewDirection,reviewerPrompt,reviewStageArtifact,reviewWritingCandidate,revisionInput,scoreRewrites} from "../_shared/creative-review.mjs";
 const ROOT=(Deno.env.get("SUPABASE_URL")||"").replace(/\/$/,"");
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function key(){
@@ -511,13 +511,21 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
  let finishing=false;
  try{
    let result;
-   const songReview=chosen.key==="writing_review" && hasFullEditorialRun;
+   const fullWritingReview=chosen.key==="writing_review" && hasFullEditorialRun;
    if(["incomplete","regrading"].includes(actual.evidence?.creative_scorecard?.status)){
      const saved=actual.evidence;
      result={text:saved.creative_candidate?.artifact,findings:saved.review_findings,rejected:true,provider:saved.provider,model:saved.model,
        response_id:saved.response_id,reviews:saved.editorial_reviews,reviewer:saved.reviewer,lyric_checks:saved.lyric_checks};
    }else if(selectedScorecard){
      result={text:selectedScorecard.winner.artifact,provider:"editorial-scorecard",model:null};
+   }else if(fullWritingReview){
+     const manuscript=workingDraft?.output_text;
+     requireWritingArtifact("writing_proofread",manuscript);
+     const isRevision=s.attempts.some(row=>row.step_key==="writing_review" && row.output_text?.startsWith("VERDICT: REPAIR"));
+     result=await reviewWritingCandidate({
+       prompt,artifact:manuscript,
+       review:reviewPrompt=>runText(reviewPrompt,imageData,lyricStage ? "lyrics" : true,isRevision),
+     });
    }else if(confirmedWriting && !approvedReplacement){
      result={text:workingDraft.output_text,provider:"verified-writing-handoff",model:null};
    }else if(approvedReplacement && chosen.key==="writing_rewrite"){
@@ -533,7 +541,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
    }else if(chosen.agent==="visual_tool_selector"){
      if(!visualToolInventory?.configured)throw Error("Image provider selection is blocked: OPENAI_API_KEY or CBTED_IMAGE_MODEL is not configured.");
      result={text:"Selected configured private image tool: "+visualToolInventory.provider+" / "+visualToolInventory.model+". This records tool selection only. Generation remains deferred to visual_generate_1 and still requires its separate approval; no image was generated and no credits were spent.",provider:"backend-config",model:visualToolInventory.model};
-    }else result=chosen.kind==="text"?await runText(prompt,imageData,songReview && lyricStage ? "lyrics" : isReview,Boolean(actual.evidence?.creative_revision) || ["writing_synthesizer","writing_reviewer","writing_proofreader"].includes(chosen.agent) && s.attempts.some(x=>x.step_key==="writing_review" && x.output_text?.startsWith("VERDICT: REPAIR")),null,null,Boolean(visualDraftRules)):await runImage(
+    }else result=chosen.kind==="text"?await runText(prompt,imageData,isReview,Boolean(actual.evidence?.creative_revision) || ["writing_synthesizer","writing_reviewer","writing_proofreader"].includes(chosen.agent) && s.attempts.some(x=>x.step_key==="writing_review" && x.output_text?.startsWith("VERDICT: REPAIR")),null,null,Boolean(visualDraftRules)):await runImage(
     other.find(x=>x.step_key==="visual_prompt_"+chosen.key.split("_").pop())?.output_text||prompt,user,s.run.project_id,token,rules,soundtrack?.reference_ids||[]);
    if(writingSource)requireWritingArtifact(chosen.key,result.text);
    if(["idea_critique","writing_critique"].includes(chosen.key) && direction && /^VERDICT: REPAIR\b/.test(result.text)){

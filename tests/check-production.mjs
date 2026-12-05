@@ -266,6 +266,13 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
  assert.equal(failure.p_result,"failed");
  assert.match(failure.p_text,/^VERDICT: REPAIR\n[\s\S]*Name it once at impact/);
  assert.equal(failure.p_evidence.lyric_checks.word_repetition.status,"repair");
+ assert.equal(failure.p_evidence.editorial_reviews.critic_lyric_checks.word_repetition.status,"repair");
+ assert.equal(failure.p_evidence.editorial_reviews.editor_lyric_checks.word_repetition.status,"repair");
+ assert.equal(prompts.length,2);
+ assert.match(prompts[0].text,/Act as the independent critic/);
+ assert.match(prompts[1].text,/Act as the independent editor/);
+ assert.ok(prompts[1].text.includes(crowdedLyric));
+
  assert.deepEqual(prompts[0].schema.properties.lyric_checks.required,Object.keys(clearLyricChecks));
  assert.ok(prompts[0].text.includes(crowdedLyric));
  assert.match(prompts[0].text,/"word":"bowl","uses":3/);
@@ -312,7 +319,7 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
  const repeat=await (await execute()).json();
  assert.equal(repeat.revision_cycle_reopened,true);
  assert.equal(operations.at(-1).body.p_result,"failed");
- assert.equal(prompts.length,previousPromptCount+1,"The scoring fallback cannot run before ten rewrites");
+ assert.equal(prompts.length,previousPromptCount+2,"Only the critic and editor can review before ten rewrites");
 });
 
 test("drafts a visual brief with the idea and carries it to the reviewed shot",async t=>{
