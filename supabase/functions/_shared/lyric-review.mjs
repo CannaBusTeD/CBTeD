@@ -25,7 +25,7 @@ export function isLyricDraft(workflow, sourceKind, manuscript, brief) {
     const section = line.match(SECTION);
     return (section?.[1] || section?.[2] || "").toLowerCase().match(/\b(?:verse|chorus|refrain|bridge)\b/g) || [];
   }));
-  return sections.size >= 2 || /\b(?:write (?:a |the )?(?:new )?(?:song|lyrics)|song lyrics|lyric sheet)\b/i.test(brief || "");
+  return sections.size >= 2 || /\b(?:write (?:a |the )?(?:new )?(?:song|lyrics)|new song|song lyrics|original lyrics?|lyric sheet)\b/i.test(brief || "");
 }
 
 function words(line) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {readFileSync} from "node:fs";
+import "./writing-handoff.test.mjs";
 import {AGENTS,GATED_KINDS,buildPlan,authorisation,modelInstruction,parseImageSize,reviewPassed,readEarlyVisualDraft} from "../supabase/functions/_shared/production.mjs";
 import {isLyricDraft,lyricEvidence,lyricReviewResult} from "../supabase/functions/_shared/lyric-review.mjs";
 
@@ -186,9 +187,17 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
 
  const run={id:runId,project_id:project,source_version_id:sourceVersion,workflow:"song_video",intent:"execute",status:"running",instructions:"Develop this song."};
  const plan=buildPlan({workflow:run.workflow,intent:run.intent});
+ const writingOutputs={
+  writing_draft:crowdedLyric,
+  writing_critique:"The opening repeats the same object before the lyric reaches the step.",
+  writing_edit:"Name the bowl once, at the moment of impact.",
+  writing_language_audit:"Vary the line openings and keep the final phrase in ordinary speech.",
+  writing_rewrite:crowdedLyric,
+  writing_proofread:crowdedLyric
+ };
  const steps=plan.steps.map(({key,sequence,...step})=>({
   ...step,step_key:key,sequence_index:sequence,status:sequence<7?"passed":"pending",attempt_number:0,
-  ...(key==="writing_proofread"?{output_text:crowdedLyric}:{})
+  ...(writingOutputs[key]?{output_text:writingOutputs[key]}:{})
  }));
  let attempts=[];
  let modelReply={verdict:"PASS",findings:"Review complete.",lyric_checks:{...clearLyricChecks,
