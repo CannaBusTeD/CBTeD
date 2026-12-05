@@ -184,6 +184,7 @@ async function loadOwnedReferenceImages(token,referenceIds){
    reference_role:typeof a.metadata?.reference_role==="string"?a.metadata.reference_role:null
  }))};
 }
+class InvalidSunoDirection extends Error {}
 async function runText(prompt,imageData=null,isReview=false,revision=false,scoreVersions=null,songSections=null,includeVisualDraft=false){
  const imageDataUrls=Array.isArray(imageData)?imageData:(imageData?[imageData]:[]);
  const secret=Deno.env.get("OPENAI_API_KEY"),model=revision?(Deno.env.get("CBTED_EDITORIAL_REPAIR_MODEL")||"gpt-5.4-mini"):Deno.env.get("CBTED_TEXT_MODEL");
@@ -212,15 +213,17 @@ async function runText(prompt,imageData=null,isReview=false,revision=false,score
  const stage=JSON.parse(text);
  if(songSections){
    const sections=[...songSections],used=new Set();
-   if(!stage.style?.trim() || stage.style.trim().length>1000 || !stage.cues?.length)throw Error("Music direction requires a separate style field and arrangement cues");
+   if(typeof stage.style!=="string" || !stage.style.trim())throw new InvalidSunoDirection("The music director omitted Suno Style");
+   if(stage.style.trim().length>1000)throw new InvalidSunoDirection("Suno Style exceeded 1000 characters");
+   if(!Array.isArray(stage.cues) || !stage.cues.length)throw new InvalidSunoDirection("The music director omitted all section cues");
    for(const cue of stage.cues){
-     if(!Number.isInteger(cue.section)||cue.section<0||cue.section>=sections.length||used.has(cue.section)||!cue.direction?.trim()||/[\[\]\r\n]/.test(cue.direction))throw Error("Invalid music cue or section");
+     if(!Number.isInteger(cue.section)||cue.section<0||cue.section>=sections.length||used.has(cue.section)||!cue.direction?.trim()||/[\[\]\r\n]/.test(cue.direction))throw new InvalidSunoDirection("Invalid music cue or section");
      sections[cue.section]="["+cue.direction.trim()+"]\n"+sections[cue.section];
      used.add(cue.section);
    }
-   if(used.size!==sections.length)throw Error("Music direction must cover every lyric section");
+   if(used.size!==sections.length)throw new InvalidSunoDirection("Music direction must cover every lyric section");
    const lyrics=sections.join("\n\n");
-   if(lyrics.length>5000)throw Error("Arranged lyrics exceed the Suno lyrics limit");
+   if(lyrics.length>5000)throw new InvalidSunoDirection("Arranged lyrics exceed the Suno lyrics limit");
    return {text:"SUNO LYRICS\n"+lyrics+"\n\nSUNO STYLE\n"+stage.style.trim(),provider:"openai-responses",model,response_id:result.id};
  }
  if(scoreVersions)return {entries:stage.entries,model,response_id:result.id};
@@ -232,6 +235,23 @@ async function runText(prompt,imageData=null,isReview=false,revision=false,score
  if(stage.status!=="complete" || !stage.artifact?.trim() )throw Error("Stage did not produce a deliverable: "+String(stage.reason||"empty artifact").slice(0,230));
  return {text:stage.artifact,provider:"openai-responses",model,response_id:result.id,
   ...(includeVisualDraft?{visual_draft:stage.visual_draft}:{})};
+}
+async function writeSunoDirection(prompt,manuscript){
+ const sections=manuscript.trim().replace(/\r\n?/g,"\n").split(/\n[ \t]*\n+/);
+ const cueLimit=Math.min(150,Math.floor((5000-sections.join("\n\n").length-3*sections.length)/sections.length));
+ if(cueLimit<25)throw Error("The locked lyrics leave too little space for a separate music cue per section");
+ const request=prompt+"\nThis step writes a text arrangement and style only. Produce the complete result now; the recording and all provider decisions are handled separately. "+
+   "Keep the style concise, at most 750 characters. Put global genre, tempo, voice and production guidance in style. "+
+   "Give each numbered section one specific single-line musical direction of at most "+cueLimit+
+   " characters. Describe arrangement, vocal performance or progression. Directions must not contain square brackets or sung lyrics. "+
+   "The server adds brackets and inserts them without changing the original words. Return one cue for each section (0 through "+
+   (sections.length-1)+") and the separate style. Sections: "+JSON.stringify(sections);
+ try{return await runText(request,null,false,false,null,sections);}
+ catch(error){
+   if(!(error instanceof InvalidSunoDirection))throw error;
+   return runText(request+"\nCorrect the previous response: "+error.message+
+     ". Produce a compact global style and exactly "+sections.length+" valid, numbered arrangement cues.",null,false,false,null,sections);
+ }
 }
 async function runImage(prompt,user,project,token,rules,requiredReferenceIds=[]){
  const setting=rules.find(r=>r.scope==="visual"&&r.rule_key==="image_generation_settings"&&r.is_locked);
@@ -547,8 +567,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
    }else if(chosen.key==="audio_direction" && ["idea_to_publish_audio","song_video","song_video_publish"].includes(s.run.workflow)){
      const manuscript=reviewedSongManuscript(s);
      requireWritingArtifact("reviewed manuscript",manuscript);
-     const sections=manuscript.trim().split(/\n\s*\n/);
-     result=await runText(prompt+"\nWrite a concrete separate Suno style and one section-specific musical cue for each numbered section. Use zero-based section numbers. Make instrumentation, pacing, dynamics, transitions and vocal performances clear where the creator brief specifies them. Return only cues and style. The server inserts the cues in square brackets into the exact lyric.\n"+JSON.stringify(sections),null,false,false,null,sections);
+     result=await writeSunoDirection(prompt,manuscript);
    }else if(chosen.key==="audio_select_tool" && reviewedSongManuscript(s)){
      const direction=s.steps.find(item=>item.step_key==="audio_direction" && item.status==="passed");
      if(!direction?.output_text?.startsWith("SUNO LYRICS\n") || !direction.output_text.includes("\n\nSUNO STYLE\n")){
