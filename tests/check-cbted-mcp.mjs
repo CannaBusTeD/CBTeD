@@ -138,12 +138,13 @@ assert.ok(gate,"Dedicated editorial gate must be present");
 const editorialGate = gate.content.split("Full-song editorial gate")[1]?.split("Prose and fiction")[0];
 assert.ok(editorialGate, "Full-song editorial gate must be present");
 let previousPhase = -1;
-for (const phase of ["Critique.", "Recommendations.", "Rewrite.", "Review the complete manuscript", "writer and reviewer jointly select"]) {
+for (const phase of ["Critique.", "Recommendations.", "Rewrite.", "critic and editor independently review", "writer, critic and editor independently score"]) {
   const position = editorialGate.indexOf(phase);
   assert.ok(position > previousPhase, "Missing or out-of-order editorial stage: " + phase);
   previousPhase = position;
 }
-assert.match(editorialGate, /Three is the maximum\./);
+assert.match(editorialGate, /After ten completed rewrites/);
+assert.match(editorialGate, /tied leaders until one leads/);
 assert.equal(networkCalls,0,"Reading public bundled rules must not access private APIs");
 const blocked=await rpc("tools/call",{name:"cbted_list_projects",arguments:{}});
 assert.equal(blocked.result.isError,true);
