@@ -86,7 +86,7 @@ const tools = [
   tool("cbted_plan_production","Plan a CBTeD workflow without generating content. intent=plan is read-only; intent=execute persists a new run but does not start any agents.",{project_id:U,workflow:{type:"string",enum:["writing","writing_critique","writing_suggestions","writing_line_edit","writing_rewrite","visual","animation","song_video","idea_to_publish","audio","song_video_publish","idea_to_publish_audio","animation_publish","plan_only"]},intent:{type:"string",enum:["plan","execute"]},instructions:S,source_version_id:U,image_count:{type:"integer",minimum:1,maximum:20},video_count:{type:"integer",minimum:1,maximum:20}},["workflow","intent"],false),
   tool("cbted_get_production_status","Read an owned production run, every atomic step and its explicit approval decisions.",{run_id:U},["run_id"],true),
   tool("cbted_approve_production_step","Record a user-approved or revoked authorisation for one specific gated step. NEVER infer approval from a prior instruction or call this without the user's explicit decision.",{run_id:U,step_key:S,decision:{type:"string",enum:["approved","rejected","revoked"]},note:S},["run_id","step_key","decision"],false),
-  tool("cbted_execute_next","Execute only the next authorised single production operation through the controlled backend. Paid provider generation is disabled unless backend credentials and opt-in are configured.",{run_id:U},["run_id"],false),
+  tool("cbted_execute_next","Execute one authorised next operation. Explicitly calling this on a completed reviewed Writing run starts or resumes its Suno music preparation without generating audio.",{run_id:U},["run_id"],false),
   tool("cbted_rebase_zero_credit_media_run_rules","Narrow owner-only repair for an approved earliest-pending image stage whose exact existing job is ready, native, zero-credit and requires no media credit approval. Refresh only that run's locked-rules snapshot and return an audited receipt; never creates a run/job/approval, claims, generates, reviews, finishes or publishes. Re-read before the normal claims.",{run_id:U,step_key:S,job_id:U},["run_id","step_key","job_id"],false),
   tool("cbted_claim_production_step","Atomically claim one authorised stage before invoking a ChatGPT native tool. It rejects premature execution, missing approvals, and changed locked rules.",{run_id:U,step_key:S},["run_id","step_key"],false),
   tool("cbted_finish_production_step","Record actual output after a previously authorised tool operation. Media requires a project-owned verified private asset, not a prompt or temporary link.",{run_id:U,step_key:S,result:{type:"string",enum:["passed","failed"]},text:S,asset_id:U,evidence:{type:"object"}},["run_id","step_key","result"],false),
@@ -297,7 +297,8 @@ async function runTool(name,a,token,user){
      cbted_retry_production_step:"retry"
    };
    const endpoint=SUPABASE_URL+"/functions/v1/cbted-orchestrator/"+endpoints[name];
-   const body=name==="cbted_get_production_status"||name==="cbted_execute_next"?{run_id:a.run_id}:
+   const body=name==="cbted_get_production_status"?{run_id:a.run_id}:
+     name==="cbted_execute_next"?{run_id:a.run_id,continue_reviewed_writing:true}:
      name==="cbted_approve_production_step"?{run_id:a.run_id,step_key:a.step_key,decision:a.decision,note:a.note}:
      name==="cbted_claim_production_step"?{run_id:a.run_id,step_key:a.step_key}:
      name==="cbted_finish_production_step"?{run_id:a.run_id,step_key:a.step_key,result:a.result,text:a.text,asset_id:a.asset_id,evidence:a.evidence}:
