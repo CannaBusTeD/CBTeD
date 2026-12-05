@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { buildPlan } from "../supabase/functions/_shared/production.mjs";
 
 const owner = "00000000-0000-4000-8000-000000000001";
@@ -80,9 +81,13 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
       default: throw Error("Unexpected fixture path: " + url.pathname);
     }
   });
+  const previousDeno = globalThis.Deno;
   globalThis.Deno = { env, serve: value => { handler = value; } };
-  t.after(() => { delete globalThis.Deno; });
-  await import("../supabase/functions/cbted-orchestrator/index.ts?" + encodeURIComponent(t.name));
+  t.after(() => { globalThis.Deno = previousDeno; });
+  const entrypoint = new URL("../supabase/functions/cbted-orchestrator/index.ts", import.meta.url);
+  const shared = new URL("../_shared/", entrypoint);
+  const script = readFileSync(entrypoint, "utf8").replaceAll('from "../_shared/', 'from "' + shared.href);
+  await import("data:text/javascript;base64," + Buffer.from(script + "\n// " + t.name).toString("base64"));
   async function call(action = "execute-next", data = {}) {
     const response = await handler(new Request("https://cbted.test/" + action, {
       method: "POST",
