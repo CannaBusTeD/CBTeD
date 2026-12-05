@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { buildPlan } from "../supabase/functions/_shared/production.mjs";
+
+const owner = "00000000-0000-4000-8000-000000000001";
+const project = "00000000-0000-4000-8000-000000000002";
+const runId = "00000000-0000-4000-8000-000000000003";
+const versionId = "00000000-0000-4000-8000-000000000004";
+const ideas = "A bus crosses a bridge after the last passenger has got out.";
+const lyric = "[Verse 1]\nI stayed till the windows turned black.\nThe bus carried on over the river.\n\n[Refrain]\nOne empty seat was enough.";
+const critique = "“One empty seat was enough” gives the refrain a concrete turn. Let the first verse show what changed.";
+const modelResponse = artifact => Response.json({
+  id: "response-fixture", status: "completed",
+  output: [{ content: [{ type: "output_text", text: JSON.stringify({ status: "complete", artifact, reason: "" }) }] }],
+});
+const env = new Map([
+  ["SUPABASE_URL", "https://cbted.test"], ["SUPABASE_ANON_KEY", "fixture-key"],
+  ["CBTED_TEXT_MODEL", "fixture-model"], ["OPENAI_API_KEY", "fixture-only"],
+  ["CBTED_WRITING_API_OWNER_ID", owner],
+]);
+const rules = ["core/CBTeD_Workflow.md", "writing/Writing_Studio.md", "writing/Lyric_Master.md"]
+  .map(path => ({ path, sha: "fixture", content: "Synthetic rule document for a transport test." }));
+
+async function harness(t, { workflow = "writing", content = null, kind = "idea", outputs = [] } = {}) {
+  const run = {
+    id: runId, project_id: project, source_version_id: versionId, workflow,
+    intent: "execute", instructions: "NEW SONG / write from the saved ideas", status: "active",
+  };
+  const steps = buildPlan({ workflow, intent: "execute" }).steps.map(step => ({
+    project_id: project, run_id: runId, step_key: step.key,
+    agent: step.agent, studio: step.studio, kind: step.kind, depends_on: step.depends_on,
+    approval_required: step.approval_required, status: "pending", attempt_number: 0,
+  }));
+  const prompts = [];
+  const mutations = [];
+  let handler;
+  t.mock.method(globalThis, "fetch", async (input, options) => {
+    const url = new URL(input);
+    if (url.origin === "https://api.openai.com" && url.pathname === "/v1/responses") {
+      prompts.push(JSON.parse(options.body).input[0].content[0].text);
+      assert.ok(outputs.length, "Unexpected provider call");
+      return modelResponse(outputs.shift());
+    }
+    assert.equal(url.origin, "https://cbted.test", "No live service is allowed in this test");
+    switch (url.pathname) {
+      case "/auth/v1/user": return Response.json({ id: owner });
+      case "/functions/v1/cbted-mcp":
+        return Response.json({ result: { structuredContent: { documents: rules } } });
+      case "/rest/v1/production_runs": return Response.json([run]);
+      case "/rest/v1/production_steps": {
+        const key = url.searchParams.get("step_key");
+        return Response.json(key ? steps.filter(step => key === "eq." + step.step_key) : steps);
+      }
+      case "/rest/v1/source_versions":
+        assert.equal(url.searchParams.get("id"), "eq." + versionId);
+        assert.equal(url.searchParams.get("project_id"), "eq." + project);
+        return Response.json([{ id: versionId, content, ideas, source: { source_kind: kind } }]);
+      case "/rest/v1/project_rules":
+      case "/rest/v1/sources":
+      case "/rest/v1/production_approvals":
+      case "/rest/v1/production_step_attempts": return Response.json([]);
+      case "/rest/v1/rpc/cbted_claim_production_step": {
+        const body = JSON.parse(options.body);
+        mutations.push(body);
+        const step = steps.find(step => step.step_key === body.p_step);
+        assert.equal(step.status, "pending");
+        step.status = "in_progress";
+        step.attempt_number++;
+        return Response.json({ status: step.status });
+      }
+      case "/rest/v1/rpc/cbted_finish_production_step": {
+        const body = JSON.parse(options.body);
+        mutations.push(body);
+        const step = steps.find(step => step.step_key === body.p_step);
+        assert.equal(step.status, "in_progress");
+        Object.assign(step, { status: body.p_result, output_text: body.p_text, evidence: body.p_evidence });
+        if (step.status === "failed") run.status = "blocked";
+        return Response.json({ status: step.status });
+      }
+      default: throw Error("Unexpected fixture path: " + url.pathname);
+    }
+  });
+  globalThis.Deno = { env, serve: value => { handler = value; } };
+  t.after(() => { delete globalThis.Deno; });
+  await import("../supabase/functions/cbted-orchestrator/index.ts?" + encodeURIComponent(t.name));
+  async function call(action = "execute-next", data = {}) {
+    const response = await handler(new Request("https://cbted.test/" + action, {
+      method: "POST",
+      headers: { Authorization: "Bearer fixture" },
+      body: JSON.stringify({ run_id: runId, ...data }),
+    }));
+    return { status: response.status, body: await response.json() };
+  }
+  return { call, steps, prompts, mutations };
+}
+
+test("an ideas-only version commissions a new draft and the critic receives its exact saved text", async t => {
+  const { call, steps, prompts } = await harness(t, { outputs: [lyric, critique] });
+  assert.equal((await call()).body.step, "writing_draft");
+  assert.match(prompts[0], /"commissioned_original":true/);
+  assert.ok(prompts[0].includes(ideas));
+  assert.ok(prompts[0].includes("complete first draft"));
+  assert.doesNotMatch(prompts[0], /BEGIN EXACT MANUSCRIPT/);
+  assert.equal(steps[0].output_text, lyric);
+  assert.equal((await call()).body.step, "writing_critique");
+  assert.ok(prompts[1].includes("BEGIN EXACT MANUSCRIPT\n" + lyric + "\nEND EXACT MANUSCRIPT"));
+  assert.equal(steps[1].output_text, critique);
+});
+
+test("a provider label fails the draft and leaves the critic pending", async t => {
+  const { call, steps, prompts } = await harness(t, { outputs: ["writing_draft_manuscript_v1"] });
+  const result = await call();
+  assert.equal(result.status, 400);
+  assert.match(result.body.error, /actual text/);
+  assert.equal(steps[0].status, "failed");
+  assert.equal(steps[1].status, "pending");
+  assert.equal((await call()).body.executed, false);
+  assert.equal(prompts.length, 1);
+});
+
+test("a previously passed label cannot start a fresh provider call for the next editor", async t => {
+  const { call, steps, prompts, mutations } = await harness(t);
+  Object.assign(steps[0], { status: "passed", output_text: lyric });
+  Object.assign(steps[1], { status: "passed", output_text: "writing_critique (line-specific)" });
+  const result = await call();
+  assert.equal(result.status, 400);
+  assert.match(result.body.error, /writing critique needs the actual text/);
+  assert.equal(prompts.length, 0);
+  assert.equal(mutations.length, 0);
+});
+
+test("a native writer cannot pass a title or reference as a manuscript", async t => {
+  const { call, steps } = await harness(t);
+  steps[0].status = "in_progress";
+  const result = await call("finish", {
+    result: "passed", step_key: "writing_draft", text: "## Manuscript\n[Verse 1]\nwriting_draft_manuscript_v1",
+  });
+  assert.equal(result.status, 400);
+  assert.equal(steps[0].status, "failed");
+});
+
+test("an exact existing manuscript still reaches an explicitly scoped critique", async t => {
+  const { call, prompts, steps } = await harness(t, {
+    workflow: "writing_critique", content: "I stayed until the light changed.", kind: "song", outputs: [critique],
+  });
+  assert.equal((await call()).body.step, "writing_critique");
+  assert.ok(prompts[0].includes("BEGIN EXACT MANUSCRIPT\nI stayed until the light changed.\nEND EXACT MANUSCRIPT"));
+  assert.ok(prompts[0].includes(ideas));
+  assert.equal(steps[0].status, "passed");
+});
+
+test("a native short piece is preserved without a minimum length", async t => {
+  const { call, steps } = await harness(t);
+  steps[0].status = "in_progress";
+  const line = "I stayed until the light changed.";
+  const result = await call("finish", { result: "passed", step_key: "writing_draft", text: line });
+  assert.equal(result.status, 200);
+  assert.equal(steps[0].output_text, line);
+});
