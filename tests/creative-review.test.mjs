@@ -68,44 +68,47 @@ test("a tie regrades only tied leaders and retains an interrupted ballot", async
   assert.deepEqual(resolved.winner, version(2));
 });
 
-test("persistent relative ties deliver complete ballots to the senior editor", async () => {
+test("a tie can take more than three rounds and still needs all three roles", async () => {
   const candidate = version(10);
-  const score = (role, versions, method, evidence) => {
-    if (method === "adjudication") {
-      assert.equal(role, "editor");
-      assert.equal(evidence.rounds.length, 3);
-      return ballot(versions, 3);
-    }
+  let resolve = false;
+  const score = (role, versions, method, previousScores) => {
     if (method === "absolute") {
       const receipt = ballot(versions, role === "writer" ? 2 : 3);
       if (role === "editor") receipt.entries[1].score = 9;
       return receipt;
     }
-    // Three relative rankings whose score gaps cancel out.
-    return {entries: versions.map(row=>({
-      rewrite:row.number,step:row.step,attempt:row.attempt,reason:"Exact comparative evidence",
-      score: row.number===2 ? (role==="editor"?6:9) : (role==="editor"?10:7),
-    }))};
+    assert.equal(method, "relative");
+    assert.deepEqual(versions.map(row => row.number), [2, 3]);
+    assert.deepEqual(previousScores.map(entry => entry.rewrite), [2, 3]);
+    return ballot(versions, resolve && role !== "critic" ? 3 : null);
   };
   let previous;
-  for(let i=0;i<5;i++) previous=await scoreRewrites({candidate,attempts:history,previous,score});
-  assert.equal(previous.status,"selected");
-  assert.equal(previous.winner.number,3);
-  assert.equal(previous.rounds.length,3);
-  assert.ok(previous.adjudication);
+  for (let round = 0; round <= 5; round++) {
+    previous = await scoreRewrites({ candidate, attempts: history, previous, score });
+    assert.equal(previous.status, "regrading");
+    assert.equal(previous.winner, null);
+    assert.equal(previous.rounds.length, round);
+  }
+  resolve = true;
+  const resolved = await scoreRewrites({ candidate, attempts: history, previous, score });
+  assert.equal(resolved.status, "selected");
+  assert.equal(resolved.winner.number, 3);
+  assert.equal(resolved.rounds.length, 6);
+  assert.deepEqual(Object.keys(resolved.rounds.at(-1).scores), ["writer", "critic", "editor"]);
 });
 
-test("a motion critic rejection returns the actual work before the editor receives it", async () => {
+test("a motion critic rejection returns the actual work with both exact assessments", async () => {
   const result = await reviewStageArtifact({
     step: "animation_motion_plan", prompt: "Verified reference and timed scene", result: { text: "Tilt down to the shoes" },
     review(prompt) {
       assert.ok(prompt.includes("Tilt down to the shoes"));
-      assert.ok(prompt.includes("Act as the critic"));
-      return { text: "VERDICT: REPAIR\nThe tilt exceeds the shot duration." };
+      return prompt.includes("Act as the critic")
+        ? { text: "VERDICT: REPAIR\nThe tilt exceeds the shot duration." }
+        : { text: "VERDICT: PASS\nThe action and subject match the reference." };
     },
   });
   assert.equal(result.rejected, true);
-  assert.equal(result.reviewer, "critic");
   assert.equal(result.text, "Tilt down to the shoes");
-  assert.equal(result.reviews.editor, undefined);
+  assert.match(result.findings, /The tilt exceeds the shot duration/);
+  assert.match(result.findings, /The action and subject match the reference/);
 });

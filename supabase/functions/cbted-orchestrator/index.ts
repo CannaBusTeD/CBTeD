@@ -14,8 +14,8 @@ function key(){
 }
 const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{"content-type":"application/json","cache-control":"no-store","access-control-allow-origin":"*","access-control-allow-headers":"authorization,apikey,content-type","access-control-allow-methods":"POST,GET,OPTIONS"}});
 const requiredUUID=(value,label)=>{if(typeof value!=="string"||!UUID.test(value))throw Error("Invalid "+label);return value;};
-async function requestJSON(url,headers={},method="GET",body=undefined){
- const resp=await fetch(url,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});
+async function requestJSON(url,headers={},method="GET",body=undefined,signal=undefined){
+ const resp=await fetch(url,{method,headers,body:body===undefined?undefined:JSON.stringify(body),signal});
  const txt=await resp.text();let payload;try{payload=txt?JSON.parse(txt):{};}catch{throw Error("Remote service returned invalid JSON");}
  if(!resp.ok){
   const endpoint=new URL(url);
@@ -204,7 +204,8 @@ async function runText(prompt,imageData=null,isReview=false,revision=false,score
   : {type:"object",additionalProperties:false,properties:artifactFields,required:Object.keys(artifactFields)};
  const result=await requestJSON("https://api.openai.com/v1/responses",
  {Authorization:"Bearer "+secret,"content-type":"application/json"},"POST",
- {model,store:false,text:{format:{type:"json_schema",name:"stage_result",strict:true,schema}},input:[{role:"user",content:[{type:"input_text",text:prompt},...imageDataUrls.map(image_url=>({type:"input_image",image_url,detail:"high"}))]}],max_output_tokens:8000});
+ {model,store:false,text:{format:{type:"json_schema",name:"stage_result",strict:true,schema}},input:[{role:"user",content:[{type:"input_text",text:prompt},...imageDataUrls.map(image_url=>({type:"input_image",image_url,detail:"high"}))]}],max_output_tokens:scoreVersions?4000:8000},
+ scoreVersions?AbortSignal.timeout(45000):undefined);
  if(result.status!=="completed")throw Error("Text provider did not complete");
  const text=result.output?.flatMap(x=>x.content||[]).filter(x=>x.type==="output_text").map(x=>x.text).join("\n")||"";
  if(!text.trim())throw Error("Text provider returned no content");
@@ -513,7 +514,8 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
    const songReview=chosen.key==="writing_review" && hasFullEditorialRun;
    if(["incomplete","regrading"].includes(actual.evidence?.creative_scorecard?.status)){
      const saved=actual.evidence;
-     result={text:saved.creative_candidate?.artifact,findings:saved.review_findings,rejected:true,provider:saved.provider,model:saved.model,response_id:saved.response_id};
+     result={text:saved.creative_candidate?.artifact,findings:saved.review_findings,rejected:true,provider:saved.provider,model:saved.model,
+       response_id:saved.response_id,reviews:saved.editorial_reviews,reviewer:saved.reviewer,lyric_checks:saved.lyric_checks};
    }else if(selectedScorecard){
      result={text:selectedScorecard.winner.artifact,provider:"editorial-scorecard",model:null};
    }else if(confirmedWriting && !approvedReplacement){
@@ -534,6 +536,19 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
     }else result=chosen.kind==="text"?await runText(prompt,imageData,songReview && lyricStage ? "lyrics" : isReview,Boolean(actual.evidence?.creative_revision) || ["writing_synthesizer","writing_reviewer","writing_proofreader"].includes(chosen.agent) && s.attempts.some(x=>x.step_key==="writing_review" && x.output_text?.startsWith("VERDICT: REPAIR")),null,null,Boolean(visualDraftRules)):await runImage(
     other.find(x=>x.step_key==="visual_prompt_"+chosen.key.split("_").pop())?.output_text||prompt,user,s.run.project_id,token,rules,soundtrack?.reference_ids||[]);
    if(writingSource)requireWritingArtifact(chosen.key,result.text);
+   if(["idea_critique","writing_critique"].includes(chosen.key) && direction && /^VERDICT: REPAIR\b/.test(result.text)){
+     const editorKey=chosen.key==="idea_critique" ? "idea_refine" : "writing_edit";
+     const editor=planned.steps.find(step=>step.key===editorKey);
+     if(editor){
+       const artifact=editorKey==="idea_refine" ? concept : workingDraft.output_text;
+       const editorPrompt=takePrompt(s,editor,rulebook,original,projectRules,lyrics,writingSource);
+       const editorResult=await runText(reviewerPrompt(editorPrompt,reviewDirection(editorKey,s),artifact)+
+         "\n\nThe critic recorded these findings. Judge the artifact in your own role.\n"+result.text,null,true,true);
+       result={...result,rejected:true,reviewer:"critic and editor",
+         findings:"VERDICT: REPAIR\nCritic\n"+result.text+"\n\nEditor\n"+editorResult.text,
+         reviews:{critic:result.text,critic_response_id:result.response_id,editor:editorResult.text,editor_response_id:editorResult.response_id}};
+     }
+   }
    if(chosen.kind==="text" && !result.rejected) {
      result=await reviewStageArtifact({
        step:chosen.key,prompt,result,images:imageData,
@@ -554,12 +569,11 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
      scorecard=await scoreRewrites({
        candidate,attempts:s.attempts,
        previous:actual.evidence?.creative_scorecard,
-       score:(role,versions,method,ballots)=>runText(
+       score:(role,versions,method,previousScores)=>runText(
          (method==="absolute" ? "Independently grade these ten rewrites as the "+role+". Use integer scores out of ten." :
-           method==="relative" ? "As the "+role+", compare only these previously tied rewrites against one another. Give each a different integer score out of ten, with higher scores for stronger work." :
-           "As senior editor, resolve the remaining tie after considering all three reviewers' earlier scores and reasons. Give a strict relative ordering with different integer scores out of ten. Explain which concrete merits break the tie and cite the writer and critic reasoning.")+
+           "As the "+role+", reassess only these tied rewrites against one another. Score each out of ten. Compare concrete differences side by side and revisit your previous scores where the evidence warrants it.")+
          " Copy each rewrite number, stage key and attempt exactly. Assess quality, brief fidelity and the editorial evidence. Do not rewrite the work.\n"+
-         JSON.stringify({brief:s.run.instructions,rules:projectRules,versions,ballots}),null,false,true,versions),
+         JSON.stringify({brief:s.run.instructions,rules:projectRules,versions,previousScores}),imageData,false,true,versions),
      });
      reviewFailed=scorecard.status!=="selected";
    }

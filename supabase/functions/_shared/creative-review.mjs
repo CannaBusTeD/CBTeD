@@ -45,7 +45,6 @@ export function creativeCandidate(key, state, result, manuscript, concept) {
 }
 
 const roles = ["writer", "critic", "editor"];
-const maximumRelativeRounds = 3;
 
 export async function scoreRewrites({ candidate, attempts, previous, score }) {
   const versions = [...attempts.map(row => row.evidence?.creative_candidate), candidate]
@@ -65,52 +64,39 @@ export async function scoreRewrites({ candidate, attempts, previous, score }) {
   };
   let leaders = initial.leaders;
   for (const round of previous?.rounds ?? []) {
-    if (!roles.every(role => validScores(round.scores?.[role]?.entries, leaders, true))) break;
+    if (leaders.length === 1 || !roles.every(role => validScores(round.scores?.[role]?.entries, leaders))) break;
     const graded = grade(leaders, round.scores);
     result.rounds.push({ scores: round.scores, totals: graded.totals });
     leaders = graded.leaders;
   }
-  if (leaders.length === 1) return { ...result, status: "selected", winner: leaders[0] };
   result.leaders = leaders.map(version => version.number);
-  // Regrade in another claimed tick. Each fully recorded round only compares the
-  // current tied leaders. A fixed adjudication boundary prevents endless same-score calls.
-  if (!previous?.scores || previous.status === "incomplete" && !previous.rounds && !previous.pendingScores) return result;
-  if (result.rounds.length < maximumRelativeRounds) {
-    const relative = await ballots(leaders, previous.pendingScores, score, true);
-    if (roles.some(role => !relative[role])) return { ...result, status: "incomplete", pendingScores: relative };
-    const graded = grade(leaders, relative);
-    result.rounds.push({ scores: relative, totals: graded.totals });
-    return graded.leaders.length === 1
-      ? { ...result, status: "selected", winner: graded.leaders[0], leaders: graded.leaders.map(version => version.number) }
-      : { ...result, leaders: graded.leaders.map(version => version.number) };
-  }
-  try {
-    const adjudication = await score("editor", leaders, "adjudication", { initial: scores, rounds: result.rounds });
-    if (validScores(adjudication?.entries, leaders, true)) {
-      const highest = Math.max(...adjudication.entries.map(entry => entry.score));
-      return {
-        ...result, status: "selected", adjudication,
-        winner: leaders.find(version => adjudication.entries.some(entry => entry.rewrite === version.number && entry.score === highest)),
-      };
-    }
-  } catch {
-    // A real provider or proof failure remains resumable on the same last claims.
-  }
-  return { ...result, status: "incomplete" };
+  if (leaders.length === 1) return { ...result, status: "selected", winner: leaders[0] };
+  // Store the complete initial ballot first. Each later claim can add one round.
+  if (!roles.every(role => validScores(previous?.scores?.[role]?.entries, ordered))) return result;
+  const relative = await ballots(leaders, previous.pendingScores, score, true, result.rounds.at(-1)?.scores ?? scores);
+  if (roles.some(role => !relative[role])) return { ...result, status: "incomplete", pendingScores: relative };
+  const graded = grade(leaders, relative);
+  result.rounds.push({ scores: relative, totals: graded.totals });
+  result.leaders = graded.leaders.map(version => version.number);
+  return graded.leaders.length === 1
+    ? { ...result, status: "selected", winner: graded.leaders[0] }
+    : result;
 }
 
-async function ballots(versions, previous, score, relative) {
-  const result = {};
-  for (const role of roles) {
+async function ballots(versions, previous, score, relative, lastRound) {
+  const entries = await Promise.all(roles.map(async role => {
     try {
       const saved = previous?.[role];
-      const receipt = validScores(saved?.entries, versions, relative) ? saved : await score(role, versions, relative ? "relative" : "absolute");
-      if (validScores(receipt?.entries, versions, relative)) result[role] = receipt;
+      if (validScores(saved?.entries, versions)) return [role, saved];
+      const priorEntries = lastRound?.[role]?.entries.filter(entry => versions.some(version => version.number === entry.rewrite));
+      const receipt = await score(role, versions, relative ? "relative" : "absolute", priorEntries);
+      if (validScores(receipt?.entries, versions)) return [role, receipt];
     } catch {
-      // Persist successfully returned ballots with the attempt.
+      // The other valid receipts are still persisted with the attempt.
     }
-  }
-  return result;
+    return null;
+  }));
+  return Object.fromEntries(entries.filter(Boolean));
 }
 
 function grade(versions, scores) {
@@ -120,10 +106,9 @@ function grade(versions, scores) {
   return { totals, leaders: versions.filter((_, index) => totals[index] === highest) };
 }
 
-function validScores(entries, versions, relative = false) {
-  return Array.isArray(entries) && entries.length === versions.length &&
-    (!relative || new Set(entries.map(entry => entry.score)).size === versions.length) && versions.every(version =>
-    entries.filter(entry => entry.rewrite === version.number && entry.step === version.step &&
+function validScores(entries, versions) {
+  return Array.isArray(entries) && entries.length === versions.length && versions.every(version =>
+    entries.filter(entry => entry?.rewrite === version.number && entry.step === version.step &&
       entry.attempt === version.attempt && typeof entry.reason === "string" && entry.reason.trim() && Number.isInteger(entry.score) && entry.score >= 0 && entry.score <= 10).length === 1,
   );
 }
@@ -146,13 +131,12 @@ export async function reviewStageArtifact({ step, prompt, result, review, images
   if (!criteria) return result;
   const critic = await review(reviewerPrompt(prompt, "Act as the critic. Identify formulaic AI imagery or phrasing and concrete execution problems. " + criteria, result.text), images);
   const reviews = { critic: critic.text, critic_response_id: critic.response_id };
-  if (!/^VERDICT: PASS\b/.test(critic.text)) {
-    return { ...result, rejected: true, findings: critic.text, reviewer: "critic", reviews };
-  }
   const editor = await review(reviewerPrompt(prompt, "Act as the editor. Independently judge the work as a whole. " + criteria, result.text), images);
   reviews.editor = editor.text;
   reviews.editor_response_id = editor.response_id;
-  return /^VERDICT: PASS\b/.test(editor.text)
-    ? { ...result, reviews }
-    : { ...result, rejected: true, findings: editor.text, reviewer: "editor", reviews };
+  if (/^VERDICT: PASS\b/.test(critic.text) && /^VERDICT: PASS\b/.test(editor.text)) return { ...result, reviews };
+  return {
+    ...result, rejected: true, reviewer: "critic and editor", reviews,
+    findings: "VERDICT: REPAIR\nCritic\n" + critic.text + "\n\nEditor\n" + editor.text,
+  };
 }
