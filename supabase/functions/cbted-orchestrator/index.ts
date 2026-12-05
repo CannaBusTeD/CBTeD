@@ -218,6 +218,7 @@ async function runText(prompt,imageData=null,isReview=false,revision=false,score
      sections[cue.section]="["+cue.direction.trim()+"]\n"+sections[cue.section];
      used.add(cue.section);
    }
+   if(used.size!==sections.length)throw Error("Music direction must cover every lyric section");
    const lyrics=sections.join("\n\n");
    if(lyrics.length>5000)throw Error("Arranged lyrics exceed the Suno lyrics limit");
    return {text:"SUNO LYRICS\n"+lyrics+"\n\nSUNO STYLE\n"+stage.style.trim(),provider:"openai-responses",model,response_id:result.id};
@@ -303,10 +304,23 @@ function writingModelConfigured(){
 function paidExecutionEnabled(runId){
  return Deno.env.get("CBTED_ALLOW_PAID_GENERATION")==="true" || configuredRunId()===runId;
 }
+function reviewedSongManuscript(state){
+ if(!["idea_to_publish_audio","song_video","song_video_publish"].includes(state.run.workflow))return null;
+ const review=state.steps.find(item=>item.step_key==="writing_review" && item.status==="passed");
+ if(!review)return null;
+ if(review.evidence?.check==="three_role_scorecard" || review.evidence?.check==="writer_reviewer_selection"){
+   const selected=review.evidence.selected_manuscript;
+   return typeof selected==="string" && selected.trim() ? selected : null;
+ }
+ if(!/^VERDICT:\s*PASS\b/i.test(review.output_text||""))return null;
+ return state.steps.find(item=>item.step_key==="writing_proofread" && item.status==="passed")?.output_text || null;
+}
 function requireModelExecution(user,state,step){
  const owner=configuredWritingOwnerId();
  const isWritingOwner=owner!==null && user.toLowerCase()===owner;
- if(isWritingOwner && isWritingText(step)){
+ const songPreparation=["audio_direction","audio_select_tool"].includes(step.key) &&
+   step.kind==="text" && Boolean(reviewedSongManuscript(state));
+ if(isWritingOwner && (isWritingText(step) || songPreparation)){
   if(!writingModelConfigured())throw Error("Writing API is not configured");
   return;
  }
@@ -531,11 +545,16 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
    }else if(approvedReplacement && chosen.key==="writing_rewrite"){
      result={text:approvedReplacement.content,provider:"project-source",model:null};
    }else if(chosen.key==="audio_direction" && ["idea_to_publish_audio","song_video","song_video_publish"].includes(s.run.workflow)){
-     const decision=s.steps.find(item=>item.step_key==="writing_review" && item.status==="passed");
-     const manuscript=decision?.evidence?.selected_manuscript || s.steps.find(item=>item.step_key==="writing_proofread" && item.status==="passed")?.output_text;
+     const manuscript=reviewedSongManuscript(s);
      requireWritingArtifact("reviewed manuscript",manuscript);
      const sections=manuscript.trim().split(/\n\s*\n/);
-     result=await runText(prompt+"\nWrite a concrete separate Suno style and musical cues for the numbered sections. Use zero-based section numbers. Return only the cues and style; the server inserts cues into the exact lyric.\n"+JSON.stringify(sections),null,false,false,null,sections);
+     result=await runText(prompt+"\nWrite a concrete separate Suno style and one section-specific musical cue for each numbered section. Use zero-based section numbers. Make instrumentation, pacing, dynamics, transitions and vocal performances clear where the creator brief specifies them. Return only cues and style. The server inserts the cues in square brackets into the exact lyric.\n"+JSON.stringify(sections),null,false,false,null,sections);
+   }else if(chosen.key==="audio_select_tool" && reviewedSongManuscript(s)){
+     const direction=s.steps.find(item=>item.step_key==="audio_direction" && item.status==="passed");
+     if(!direction?.output_text?.startsWith("SUNO LYRICS\n") || !direction.output_text.includes("\n\nSUNO STYLE\n")){
+       throw Error("The verified music direction and separate Suno fields are required");
+     }
+     result={text:"Selected Suno Custom for this exact music direction. Lyrics and Style are separate. The provider job requires an owned connection and exact generation approval.",provider:"canonical-suno-route",model:null};
    }else if(chosen.agent==="audio_reviewer"){
      result=await reviewSoundtrack(token,s,chosen,rulebook,projectRules);
    }else if(chosen.agent==="visual_tool_selector"){
@@ -691,6 +710,12 @@ Deno.serve(async(request)=>{
    return json({run_id,created:true,executed:false,workflow:plan.workflow,steps:plan.steps.length});
   }
   if(path==="status")return json(await state(user.token,body.run_id));
+  if(path==="reviewed-writing-to-suno"){
+   const run_id=await rpc(user.token,"cbted_handoff_reviewed_writing_to_suno",{
+     p_writing_run:requiredUUID(body.run_id,"Writing run"),
+   });
+   return json({run_id});
+  }
   if(path==="approve"){
    await requireRun(user.token,body.run_id);
    const approval_id=await rpc(user.token,"cbted_decide_production_step",{p_run:body.run_id,p_step:body.step_key,p_decision:body.decision,p_note:body.note||null});
