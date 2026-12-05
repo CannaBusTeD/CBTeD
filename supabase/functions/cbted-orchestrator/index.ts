@@ -39,7 +39,7 @@ async function rest(token,table,query={}){
  return requestJSON(ROOT+"/rest/v1/"+table+"?"+qs,dbHeaders(token));
 }
 async function rpc(token,name,params){
- const permitted=["cbted_prepare_production","cbted_prepare_studio_production","cbted_decide_production_step","cbted_claim_production_step","cbted_finish_production_step","cbted_retry_production_step","cbted_repair_invalid_visual_prompt","cbted_set_studio_automation","cbted_claim_automatic_text"];
+ const permitted=["cbted_prepare_production","cbted_prepare_studio_production","cbted_decide_production_step","cbted_claim_production_step","cbted_finish_production_step","cbted_retry_production_step","cbted_repair_invalid_visual_prompt","cbted_set_studio_automation","cbted_claim_automatic_text","cbted_handoff_reviewed_writing_to_suno"];
  if(!permitted.includes(name))throw Error("Invalid RPC");
  return requestJSON(ROOT+"/rest/v1/rpc/"+name,dbHeaders(token,true),"POST",params);
 }
@@ -729,6 +729,16 @@ Deno.serve(async(request)=>{
   }
   if(path==="execute-next"){
    const s=await state(user.token,body.run_id);
+   if(body.continue_reviewed_writing===true && s.run.workflow==="writing" && s.run.status==="completed"){
+    const run_id=await rpc(user.token,"cbted_handoff_reviewed_writing_to_suno",{p_writing_run:s.run.id});
+    const song=await state(user.token,run_id);
+    const next=song.steps.find(step=>step.status!=="passed");
+    if(next?.status!=="pending" || !["audio_direction","audio_select_tool"].includes(next.step_key)){
+     return json({run_id,executed:false,step:next?.step_key??null});
+    }
+    const result=await executeOne(user.token,user.id,song,null,true);
+    return json({run_id,...result});
+   }
    return json(await executeOne(user.token,user.id,s,null,body.automatic===true));
   }
   if(path==="claim"){
