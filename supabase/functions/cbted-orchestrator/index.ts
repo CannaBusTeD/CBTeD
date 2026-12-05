@@ -3,6 +3,7 @@
 import {AGENTS,buildPlan,authorisation,modelInstruction,parseImageSize,reviewPassed,plansEarlyVisualDraft,visualDraftEvidence,readEarlyVisualDraft} from "../_shared/production.mjs";
 import {inspectAudio,readReviewAudio} from "../_shared/audio-review.mjs";
 import {isLyricDraft,lyricStageDirection,lyricCheckSchema,lyricReviewResult,hasLyricRepairs} from "../_shared/lyric-review.mjs";
+import {requireWritingArtifact,resolveWritingSource} from "../_shared/writing-handoff.mjs";
 const ROOT=(Deno.env.get("SUPABASE_URL")||"").replace(/\/$/,"");
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function key(){
@@ -103,7 +104,7 @@ async function earlierLyrics(token,ownerId,sourceId){
    .map(row=>row.versions?.[0]?.content).filter(lyric=>typeof lyric==="string" && lyric.trim());
 }
 
-function takePrompt(s,step,rulebook,original,projectRules,lyrics=null){
+function takePrompt(s,step,rulebook,original,projectRules,lyrics=null,writingSource=null){
  const completed=s.steps.filter(x=>x.status==="passed");
  const selected=completed.find(item=>item.step_key==="writing_review")?.evidence?.selected_manuscript;
  const inputs=completed.map(x=>({stage:x.step_key,artifact:selected && x.step_key==="writing_proofread"?selected:x.output_text||null,asset_id:x.asset_id||null}));
@@ -113,17 +114,18 @@ function takePrompt(s,step,rulebook,original,projectRules,lyrics=null){
  const currentAttempts=(s.attempts||[]).filter(x=>!draftStart || Date.parse(x.recorded_at)>=Date.parse(draftStart));
  const reviewedVersion=currentAttempts.find(x=>x.step_key==="writing_proofread"&&x.status==="passed"&&x.output_text);
  const revisionSource=step.key==="writing_rewrite" && reviewedVersion ? reviewedVersion.output_text : null;
- const source=selected || original || s.run.instructions;
+ const source=selected || writingSource?.creatorSource || original || s.run.instructions;
+ const originalProduction=writingSource?.commissionedOriginal ?? (!s.run.source_version_id && ["idea_to_publish","idea_to_publish_audio","writing","song_video","song_video_publish"].includes(s.run.workflow));
  const history=currentAttempts.filter(x=>x.step_key==="writing_review" && /^VERDICT:\s*REPAIR/i.test(x.output_text||"")).slice(0,1);
- const handoff=JSON.stringify({dependencies:step.depends_on,writing_state:{operation:s.run.workflow,source_version_id:s.run.source_version_id||null,stage:step.key,commissioned_original:!s.run.source_version_id&&["writing","song_video","song_video_publish","idea_to_publish","idea_to_publish_audio"].includes(s.run.workflow),current_draft_available:Boolean(manuscript)},planned_image_count:s.steps.filter(x=>x.agent==='image_generator').length,planned_clip_count:s.steps.filter(x=>x.agent==='video_generator').length,completed:["writing_reviewer","writing_proofreader"].includes(step.agent)?[]:step.key==="writing_rewrite"?inputs.filter(x=>["writing_critique","writing_edit","writing_language_audit"].includes(x.stage)):inputs,current_manuscript:revisionSource || manuscript,manuscript_under_revision:revisionSource,recorded_approvals:latestDecisions(s.approvals),review_feedback:step.agent==="writing_synthesizer"?history.map(x=>x.output_text):[]});
+ const handoff=JSON.stringify({dependencies:step.depends_on,writing_state:{operation:s.run.workflow,source_version_id:s.run.source_version_id||null,stage:step.key,commissioned_original:originalProduction,current_draft_available:Boolean(manuscript)},planned_image_count:s.steps.filter(x=>x.agent==='image_generator').length,planned_clip_count:s.steps.filter(x=>x.agent==='video_generator').length,completed:["writing_reviewer","writing_proofreader"].includes(step.agent)?[]:step.key==="writing_rewrite"?inputs.filter(x=>["writing_critique","writing_edit","writing_language_audit"].includes(x.stage)):inputs,current_manuscript:revisionSource || manuscript,manuscript_under_revision:revisionSource,recorded_approvals:latestDecisions(s.approvals),review_feedback:step.agent==="writing_synthesizer"?history.map(x=>x.output_text):[]});
  const task=modelInstruction(step,rulebook,projectRules,source,handoff,s.run.instructions);
- const originalProduction=!s.run.source_version_id && ["idea_to_publish","idea_to_publish_audio","writing","song_video","song_video_publish"].includes(s.run.workflow);
  const editorialAuthority=originalProduction ? "\nYou are developing an original commissioned work. Within the authorised stage, the assigned specialist chooses the strongest editorial and staging options. Suggestions from earlier agents are advisory, not creator mandates. The creator brief and exact hook take precedence over additions by previous agents. Do not ask the creator to choose between draft variants." : "";
- const editingText=revisionSource || manuscript || original;
- const attachment=step.studio==="writing" && editingText ? "\n\nBEGIN EXACT MANUSCRIPT\n"+editingText+"\nEND EXACT MANUSCRIPT" : "";
+ const editingText=revisionSource || manuscript || writingSource?.manuscript;
+ const attachment=step.studio==="writing" && step.key!=="writing_draft" && editingText ? "\n\nBEGIN EXACT MANUSCRIPT\n"+editingText+"\nEND EXACT MANUSCRIPT" : "";
  const lyricNotes=lyrics ? lyricStageDirection(step.agent,revisionSource || manuscript || lyrics.source,lyrics.catalogue) : "";
  const songWorkflow=["idea_to_publish_audio","song_video","song_video_publish"].includes(s.run.workflow);
- const songDirection=songWorkflow && step.key==="writing_draft" ? "\nFor a commissioned original at writing_draft, the saved idea is the source and this stage creates the first unreviewed lyric sheet. No existing manuscript or lyric-editing mode selection is required. Write the complete first draft requested by the brief. A quoted hook can recur across developed verses and refrains. A short target duration is flexible when the brief permits it. Keep arrangement packaging for audio_direction." : "";
+ const draftDirection=originalProduction && step.key==="writing_draft" ? "\nThe creator commissioned a new work from the idea and brief above. A saved idea version is the source, and an empty manuscript is expected here. Create the first original working draft in this stage for the next editor to read. Treat exploratory fragments and suggestions as optional unless the creator locks them." : "";
+ const songDirection=(songWorkflow || lyrics) && step.key==="writing_draft" ? "\nFor a commissioned original at writing_draft, the saved idea is the source and this stage creates the first unreviewed lyric sheet. No existing manuscript or lyric-editing mode selection is required. Write the complete first draft requested by the brief. A quoted hook can recur across developed verses and refrains. A short target duration is flexible when the brief permits it. Keep arrangement packaging for audio_direction." : "";
  const sunoPackage=songWorkflow && step.key==="audio_direction" ? "\nPreserve the reviewed lyric verbatim. Return separate Suno lyrics and style fields. The lyrics field must fit 5000 characters including bracketed arrangement and performance cues throughout. A provider job, funded quote, generated recording, listening approval and visual timings come later. The reviewed manuscript is the prerequisite for this text-only stage. Match the explicit genre, voices and project palette. Include only supported optional settings." : "";
  const deliverable={
    writing_critic:"Return line-specific critique of the supplied manuscript. Quote the lyric and explain the issue. Your entire deliverable is the critique.",
@@ -141,7 +143,10 @@ function takePrompt(s,step,rulebook,original,projectRules,lyrics=null){
      "\nPrepare the requested text deliverable now. Audio selection names the provider and one planned operation. Credit approval applies to submission later. Do not claim a recording, inspection, spend or runtime verification.";
  }
  const responseInstructions=step.agent==="writing_reviewer" ? "" : " Return status complete with the actual deliverable, or blocked with the missing prerequisite in reason. Never mark a request for input complete.";
- return task+editorialAuthority+songDirection+sunoPackage+"\n"+deliverable+"\nThe backend has already retrieved the project and stage state above. For a new work the saved brief authorizes an original draft. Treat generated manuscripts as working versions. Use the exact manuscript for editorial tasks. Complete only your assigned stage."+responseInstructions+attachment+lyricNotes;
+ const artifactDirection=step.studio==="writing" && step.agent!=="writing_reviewer"
+   ? "\nThe next specialist receives the literal contents of artifact. Put your complete deliverable directly in artifact, with the original line breaks where relevant. A title, stage name, manuscript ID, reference or note saying it was saved cannot be read in place of the text."
+   : "";
+ return task+editorialAuthority+draftDirection+songDirection+sunoPackage+"\n"+deliverable+"\nThe backend has already retrieved the project and stage state above. For a new work the saved brief authorizes an original draft. Treat generated manuscripts as working versions. Use the exact manuscript for editorial tasks. Complete only your assigned stage."+responseInstructions+attachment+lyricNotes+artifactDirection;
 
 }
 async function privateImageData(token,asset){
@@ -434,10 +439,17 @@ async function executeOne(token,user,s,delegatedOperation=null){
  const original=[src?.content||"",src?.ideas||"",src?.suggested_text||""].filter(Boolean).join("\n\n");
  const projectRules=rules.map(r=>r.scope+" "+r.rule_key+" revision "+r.revision_number+" locked "+r.is_locked+": "+r.body).join("\n");
  const hasFullEditorialRun=s.steps.some(item=>item.step_key==="writing_proofread");
- const workingDraft=[...other].reverse().find(item=>["writing_proofread","writing_rewrite","writing_draft"].includes(item.step_key))?.output_text;
- const lyricStage=chosen.studio==="writing" && hasFullEditorialRun && isLyricDraft(s.run.workflow,src?.source?.source_kind,workingDraft || src?.content,s.run.instructions);
- const lyrics=lyricStage?{source:src?.content,catalogue:await earlierLyrics(token,user,src?.source_id).catch(()=>null)}:null;
- let prompt=takePrompt(s,chosen,rulebook,original,projectRules,lyrics);
+ const workingDraft=[...other].reverse().find(item=>["writing_proofread","writing_rewrite","writing_draft"].includes(item.step_key));
+ const writingSource=chosen.studio==="writing" ? resolveWritingSource(s.run,src) : null;
+ if(writingSource && s.run.source_version_id && !src)throw Error("The saved source version is unavailable in this project");
+ if(writingSource && chosen.key!=="writing_draft"){
+   const writingInputs=other.filter(item=>item.studio==="writing" && (item===workingDraft || chosen.depends_on.includes(item.step_key)));
+   for(const input of writingInputs)requireWritingArtifact(input.step_key,input.output_text);
+   if(!workingDraft && !writingSource.manuscript)throw Error("Writing review needs the actual manuscript. Open a new draft from Ideas to write one first.");
+ }
+ const lyricStage=writingSource && hasFullEditorialRun && isLyricDraft(s.run.workflow,src?.source?.source_kind,workingDraft?.output_text || writingSource.manuscript,s.run.instructions);
+ const lyrics=lyricStage?{source:writingSource.manuscript,catalogue:await earlierLyrics(token,user,src?.source_id).catch(()=>null)}:null;
+ let prompt=takePrompt(s,chosen,rulebook,original,projectRules,lyrics,writingSource);
  if(visualDraftRules){
   prompt+="\nKeep artifact as the developed concept. In visual_draft, use the Visual Studio rules to write one or two provisional picture prompt sketches for that concept with subject, setting, framing and mood. Retain the creator's known continuity and style requirements. Name open questions for Writing and Storyboard. Leave shot selection, reference matching, timing and generation to their later reviewed stages. Use an empty visual_draft if the concept lacks a visual direction.";
  }
@@ -495,7 +507,7 @@ async function executeOne(token,user,s,delegatedOperation=null){
  if(approvedReplacement && chosen.key==="writing_proofread"){
    // The replacement arrived after the last rewrite. Proofread its actual text.
    const input={...s,steps:s.steps.map(item=>item.step_key==="writing_rewrite"?{...item,output_text:src.content}:item)};
-   prompt=takePrompt(input,chosen,rulebook,original,projectRules,lyrics);
+   prompt=takePrompt(input,chosen,rulebook,original,projectRules,lyrics,writingSource);
  }
  await mutate("cbted_claim_production_step",{p_run:s.run.id,p_step:chosen.key});
  try{
@@ -509,7 +521,7 @@ async function executeOne(token,user,s,delegatedOperation=null){
    }else if(chosen.key==="audio_direction" && ["idea_to_publish_audio","song_video","song_video_publish"].includes(s.run.workflow)){
      const decision=s.steps.find(item=>item.step_key==="writing_review" && item.status==="passed");
      const manuscript=decision?.evidence?.selected_manuscript || s.steps.find(item=>item.step_key==="writing_proofread" && item.status==="passed")?.output_text;
-     if(!manuscript?.trim())throw Error("The reviewed song is missing");
+     requireWritingArtifact("reviewed manuscript",manuscript);
      const sections=manuscript.trim().split(/\n\s*\n/);
      result=await runText(prompt+"\nWrite a concrete separate Suno style and musical cues for the numbered sections. Use zero-based section numbers. Return only the cues and style; the server inserts cues into the exact lyric.\n"+JSON.stringify(sections),null,false,false,null,sections);
    }else if(chosen.agent==="audio_reviewer"){
@@ -519,6 +531,7 @@ async function executeOne(token,user,s,delegatedOperation=null){
      result={text:"Selected configured private image tool: "+visualToolInventory.provider+" / "+visualToolInventory.model+". This records tool selection only. Generation remains deferred to visual_generate_1 and still requires its separate approval; no image was generated and no credits were spent.",provider:"backend-config",model:visualToolInventory.model};
     }else result=chosen.kind==="text"?await runText(prompt,imageData,songReview && lyricStage ? "lyrics" : isReview,["writing_synthesizer","writing_reviewer","writing_proofreader"].includes(chosen.agent) && s.attempts.some(x=>x.step_key==="writing_review" && x.output_text?.startsWith("VERDICT: REPAIR")),null,null,Boolean(visualDraftRules)):await runImage(
     other.find(x=>x.step_key==="visual_prompt_"+chosen.key.split("_").pop())?.output_text||prompt,user,s.run.project_id,token,rules,soundtrack?.reference_ids||[]);
+   if(writingSource)requireWritingArtifact(chosen.key,result.text);
    if(songReview && !result.selection && /^VERDICT:\s*REPAIR/i.test(result.text)){
      const proof=s.steps.find(item=>item.step_key==="writing_proofread" && item.status==="passed");
      const current={round:actual.attempt_number+1,manuscript:proof?.output_text,findings:result.text,lyric_checks:result.lyric_checks};
@@ -654,6 +667,12 @@ Deno.serve(async(request)=>{
     const h=await fetch(ROOT+"/storage/v1/object/info/cbted-project-assets/"+assets[0].storage_path,
       {method:"GET",headers:{apikey:key(),Authorization:"Bearer "+user.token}});
     if(!h.ok)throw Error("Storage object could not be verified");
+   }
+   if(body.result==="passed"&&steps[0].studio==="writing"){
+    try{requireWritingArtifact(steps[0].step_key,body.text);}catch(e){
+     await rpc(user.token,"cbted_finish_production_step",{p_run:r.id,p_step:steps[0].step_key,p_result:"failed",p_evidence:{external:true,reason:e.message}});
+     throw e;
+    }
    }
    return json(await rpc(user.token,"cbted_finish_production_step",{
     p_run:r.id,p_step:body.step_key,p_result:body.result,p_text:body.text||null,
