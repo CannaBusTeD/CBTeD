@@ -1,0 +1,1 @@
+export default "Judge the complete manuscript for movement, structure, repetition, audience and the creator’s approved intent. For lyrics check sung cadence, breath, stress and deliberate returns. Point to concrete repairs without rewriting.";

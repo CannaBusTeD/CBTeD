@@ -16,6 +16,14 @@ Story storyboard: scene storyboarder (one scene per planned image).
 Publish: publish planner > publisher > publish verifier.
 The language auditor flags formulaic phrasing but cannot determine human or AI authorship reliably.
 
+## Editorial handoff folders
+
+The executor opens role rules from `supabase/functions/_shared/editorial-rules/`. The `ideas`, `writing`, `storyboard` and `video-prompts` folders each contain `writer/rules.mjs`, `critic/rules.mjs` and `editor/rules.mjs`. The writer creates the work and reads it against the brief, the critic checks specific problems, and the editor makes the senior editorial judgment. Project rules and the pinned studio rulebook still apply.
+
+An ordinary editorial pass requires all three roles to mark the same exact version as passing and each give it at least 9 out of 10. A failed read sends that version and the cited repairs back to the writer before any later role reads it. A provider or prerequisite failure saves the draft and completed reads for recovery. It does not consume a creative rewrite.
+
+The initial draft is separate from the ten rewrites. Only after rejection of rewrite ten do all three roles score every rewrite. The scorecard persists 30 version-linked scores with reasons. A combined tie reopens only the tied leaders for relative scoring. If the tie does not shrink, all three submit strict relative rankings. A remaining combined tie is resolved by the senior editor's recorded ranking. An incomplete ballot can be resumed, and the scorecard records the evidence for each round.
+
 ## Idea to publish workflow (`idea_to_publish`)
 One run takes an idea all the way to the platforms, in this order:
 1. Craft the idea: `idea_develop` > `idea_critique` > `idea_refine`.

@@ -1,0 +1,1 @@
+export default "Find exact repetitions, clichés, formulaic phrasing, narrative gaps and mismatches with the approved idea or locked source. For lyrics also check contemporary register, stress, rhyme and sung cadence. Cite the actual words and explain how they fail.";

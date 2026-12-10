@@ -10,6 +10,11 @@ const versionId = "00000000-0000-4000-8000-000000000004";
 const ideas = "A bus crosses a bridge after the last passenger has got out.";
 const lyric = "[Verse 1]\nI stayed till the windows turned black.\nThe bus carried on over the river.\n\n[Refrain]\nOne empty seat was enough.";
 const critique = "“One empty seat was enough” gives the refrain a concrete turn. Let the first verse show what changed.";
+const successfulRead = (findings, score = 9) => ({
+  verdict: "PASS", score, findings,
+  lyric_checks: Object.fromEntries(["word_repetition", "image_repetition", "sung_flow", "register"].map(key =>
+    [key, { status: "clear", finding: "The tested version meets this criterion." }])),
+});
 const modelResponse = artifact => Response.json({
   id: "response-fixture", status: "completed",
   output: [{ content: [{ type: "output_text", text: JSON.stringify(typeof artifact === "string" ? { status: "complete", artifact, reason: "" } : artifact) }] }],
@@ -34,6 +39,7 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
   }));
   const prompts = [];
   const mutations = [];
+  const attempts = [];
   let handler;
   t.mock.method(globalThis, "fetch", async (input, options) => {
     const url = new URL(input);
@@ -58,13 +64,15 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
         return Response.json([{ id: versionId, content, ideas, source: { source_kind: kind } }]);
       case "/rest/v1/project_rules":
       case "/rest/v1/sources":
-      case "/rest/v1/production_approvals":
-      case "/rest/v1/production_step_attempts": return Response.json([]);
-      case "/rest/v1/rpc/cbted_claim_production_step": {
+      case "/rest/v1/production_approvals": return Response.json([]);
+      case "/rest/v1/production_step_attempts": return Response.json(attempts);
+      case "/rest/v1/rpc/cbted_claim_production_step":
+      case "/rest/v1/rpc/cbted_claim_automatic_text": {
         const body = JSON.parse(options.body);
         mutations.push(body);
         const step = steps.find(step => step.step_key === body.p_step);
         assert.equal(step.status, "pending");
+        if (url.pathname.endsWith("automatic_text")) assert.equal(body.p_expected_attempt, step.attempt_number);
         step.status = "in_progress";
         step.attempt_number++;
         return Response.json({ status: step.status });
@@ -75,7 +83,20 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
         const step = steps.find(step => step.step_key === body.p_step);
         assert.equal(step.status, "in_progress");
         Object.assign(step, { status: body.p_result, output_text: body.p_text, evidence: body.p_evidence });
-        if (step.status === "failed") run.status = "blocked";
+        if (step.status === "failed") {
+          const candidate = body.p_evidence.creative_candidate;
+          if (candidate && body.p_text.startsWith("VERDICT: REPAIR") && candidate.number < 10) {
+            const writer = steps.find(row => row.step_key === candidate.writer);
+            const revision = { number: candidate.number + 1, artifact: candidate.artifact,
+              findings: body.p_text, reviewer: body.p_evidence.reviewer };
+            for (const row of steps.slice(steps.indexOf(writer), steps.indexOf(step) + 1)) {
+              attempts.unshift({ ...row });
+              Object.assign(row, { status: "pending", output_text: null, evidence: row === writer ? { creative_revision: revision } : {} });
+            }
+            return Response.json({ creative_revision_reopened: true });
+          }
+          run.status = "blocked";
+        }
         return Response.json({ status: step.status });
       }
       default: throw Error("Unexpected fixture path: " + url.pathname);
@@ -96,11 +117,11 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
     }));
     return { status: response.status, body: await response.json() };
   }
-  return { call, steps, prompts, mutations };
+  return { call, steps, prompts, mutations, attempts };
 }
 
 test("an ideas-only version commissions a new draft and the critic receives its exact saved text", async t => {
-  const { call, steps, prompts } = await harness(t, { outputs: [lyric, { verdict: "PASS", findings: critique }] });
+  const { call, steps, prompts } = await harness(t, { outputs: [lyric, successfulRead("The draft keeps the single, clear hook."), successfulRead(critique)] });
   assert.equal((await call()).body.step, "writing_draft");
   assert.match(prompts[0], /"commissioned_original":true/);
   assert.ok(prompts[0].includes(ideas));
@@ -109,7 +130,34 @@ test("an ideas-only version commissions a new draft and the critic receives its 
   assert.equal(steps[0].output_text, lyric);
   assert.equal((await call()).body.step, "writing_critique");
   assert.ok(prompts[1].includes("BEGIN EXACT MANUSCRIPT\n" + lyric + "\nEND EXACT MANUSCRIPT"));
-  assert.equal(steps[1].output_text, "VERDICT: PASS\n" + critique);
+  assert.match(steps[1].output_text, /^VERDICT: PASS\b/);
+  assert.ok(steps[1].output_text.includes(critique));
+  assert.equal(steps[1].evidence.editorial_consensus.receipts.critic.score, 9);
+});
+
+test("automatic Writing sends an editor rejection and original draft back through all three folders", async t => {
+  const repair = "Replace ‘I stayed till the windows turned black’ with a shorter pickup that leaves a breath.";
+  const edited = lyric.replace("I stayed till the windows turned black.", "I stayed till dark.");
+  const passed = successfulRead("The words fit the section and leave a breath.");
+  const { call, steps, prompts, attempts } = await harness(t, { outputs: [
+    lyric, passed, passed, { ...successfulRead(repair, 8), verdict: "REPAIR" }, edited, passed, passed, passed,
+  ] });
+  const next = () => call("execute-next", { automatic: true });
+  assert.equal((await next()).body.step, "writing_draft");
+  assert.equal((await next()).body.step, "writing_critique");
+  assert.equal((await next()).body.revision_cycle_reopened, true);
+  assert.equal(steps[0].status, "pending");
+  assert.equal(attempts.find(row => row.step_key === "writing_edit").evidence.creative_candidate.artifact, lyric);
+  assert.equal((await next()).body.step, "writing_draft");
+  assert.ok(prompts[4].includes(lyric));
+  assert.ok(prompts[4].includes(repair));
+  assert.equal((await next()).body.step, "writing_critique");
+  assert.equal((await next()).body.step, "writing_edit");
+  for (const prompt of prompts.slice(5, 8)) assert.ok(prompt.includes(edited));
+  const consensus = steps[2].evidence.editorial_consensus;
+  assert.equal(consensus.version.number, 1);
+  assert.equal(consensus.version.attempt, 2);
+  assert.deepEqual(Object.values(consensus.receipts).map(receipt => receipt.score), [9, 9, 9]);
 });
 
 test("a provider label fails the draft and leaves the critic pending", async t => {

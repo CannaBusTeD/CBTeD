@@ -1,0 +1,1 @@
+export default "Re-read every scene for an executable sequence, source fidelity and visual continuity. Compare durations and beats with measured timing when it is present. Identify exact repairs for generic or unworkable shots.";
