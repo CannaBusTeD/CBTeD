@@ -184,11 +184,13 @@ async function loadOwnedReferenceImages(token,referenceIds){
    reference_role:typeof a.metadata?.reference_role==="string"?a.metadata.reference_role:null
  }))};
 }
+const EXPERT_TEXT_MODEL = "gpt-5.4";
+const EXPERT_REASONING_EFFORT = "xhigh";
 class InvalidSunoDirection extends Error {}
 async function runText(prompt,imageData=null,isReview=false,revision=false,scoreVersions=null,songSections=null,includeVisualDraft=false){
  const imageDataUrls=Array.isArray(imageData)?imageData:(imageData?[imageData]:[]);
- const secret=Deno.env.get("OPENAI_API_KEY"),model=revision?(Deno.env.get("CBTED_EDITORIAL_REPAIR_MODEL")||"gpt-5.4-mini"):Deno.env.get("CBTED_TEXT_MODEL");
- if(!secret||!model)throw Error("Text provider is not configured");
+ const secret=Deno.env.get("OPENAI_API_KEY"),model=EXPERT_TEXT_MODEL;
+ if(!secret)throw Error("Text provider is not configured");
  const lyricReview=isReview==="lyrics";
  const reviewFields={verdict:{type:"string",enum:["PASS","REPAIR","BLOCKED"]},findings:{type:"string"},
    ...(lyricReview?{lyric_checks:lyricCheckSchema}:{})};
@@ -205,8 +207,8 @@ async function runText(prompt,imageData=null,isReview=false,revision=false,score
   : {type:"object",additionalProperties:false,properties:artifactFields,required:Object.keys(artifactFields)};
  const result=await requestJSON("https://api.openai.com/v1/responses",
  {Authorization:"Bearer "+secret,"content-type":"application/json"},"POST",
- {model,store:false,text:{format:{type:"json_schema",name:"stage_result",strict:true,schema}},input:[{role:"user",content:[{type:"input_text",text:prompt},...imageDataUrls.map(image_url=>({type:"input_image",image_url,detail:"high"}))]}],max_output_tokens:scoreVersions?4000:8000},
- scoreVersions?AbortSignal.timeout(45000):undefined);
+ {model,reasoning:{effort:EXPERT_REASONING_EFFORT},store:false,text:{format:{type:"json_schema",name:"stage_result",strict:true,schema}},input:[{role:"user",content:[{type:"input_text",text:prompt},...imageDataUrls.map(image_url=>({type:"input_image",image_url,detail:"high"}))]}],max_output_tokens:24000},
+ scoreVersions?AbortSignal.timeout(90000):undefined);
  if(result.status!=="completed")throw Error("Text provider did not complete");
  const text=result.output?.flatMap(x=>x.content||[]).filter(x=>x.type==="output_text").map(x=>x.text).join("\n")||"";
  if(!text.trim())throw Error("Text provider returned no content");
@@ -319,7 +321,7 @@ function isWritingText(step){
    (step.studio==="writing" || (step.studio==="core" && ideaWritingAgents.has(step.agent)));
 }
 function writingModelConfigured(){
- return Boolean(Deno.env.get("OPENAI_API_KEY") && Deno.env.get("CBTED_TEXT_MODEL"));
+ return Boolean(Deno.env.get("OPENAI_API_KEY"));
 }
 function paidExecutionEnabled(runId){
  return Deno.env.get("CBTED_ALLOW_PAID_GENERATION")==="true" || configuredRunId()===runId;
@@ -633,6 +635,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
    const earlyVisualDraft=visualDraftRules?visualDraftEvidence(result.visual_draft,s.run.source_version_id):null;
    const evidence={
      provider:result.provider,model:result.model,response_id:result.response_id||null,lyric_checks:result.lyric_checks,
+     ...(result.provider==="openai-responses"&&result.model===EXPERT_TEXT_MODEL?{reasoning_effort:EXPERT_REASONING_EFFORT}:{}),
      ...(earlyVisualDraft?{early_visual_draft:earlyVisualDraft}:{}),
      ...(result.reviewed_asset_id?{reviewed_asset_id:result.reviewed_asset_id}:{}),
      ...(result.reviews?{editorial_reviews:result.reviews}:{}),
