@@ -200,7 +200,8 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
   ...(writingOutputs[key]?{output_text:writingOutputs[key]}:{})
  }));
  let attempts=[];
- let modelReply={verdict:"PASS",findings:"Review complete.",lyric_checks:{...clearLyricChecks,
+ const passingRead={verdict:"PASS",score:9,findings:"Review complete.",lyric_checks:clearLyricChecks};
+ let modelReply={verdict:"PASS",score:8,findings:"Review complete.",lyric_checks:{...clearLyricChecks,
    word_repetition:{status:"repair",finding:'“The bowl caught the light”, “The bowl slipped against your apron” and “The bowl broke on the step” repeat the object before the break. Name it once at impact.'}}};
  const prompts=[];
  const operations=[];
@@ -210,7 +211,8 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
   if(url.host==="api.openai.com"){
    const body=JSON.parse(options.body);
    prompts.push({schema:body.text.format.schema,text:body.input[0].content[0].text});
-   return Response.json({id:"mock-review",status:"completed",output:[{content:[{type:"output_text",text:JSON.stringify(modelReply)}]}]});
+   const response=modelReply.score===8 && /Act as the independent writer/.test(prompts.at(-1).text)?passingRead:modelReply;
+   return Response.json({id:"mock-review",status:"completed",output:[{content:[{type:"output_text",text:JSON.stringify(response)}]}]});
   }
   assert.equal(url.origin,origin);
   if(path==="user")return Response.json({id:owner});
@@ -267,10 +269,10 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
  assert.match(failure.p_text,/^VERDICT: REPAIR\n[\s\S]*Name it once at impact/);
  assert.equal(failure.p_evidence.lyric_checks.word_repetition.status,"repair");
  assert.equal(failure.p_evidence.editorial_reviews.critic_lyric_checks.word_repetition.status,"repair");
- assert.equal(failure.p_evidence.editorial_reviews.editor_lyric_checks.word_repetition.status,"repair");
+ assert.equal(failure.p_evidence.editorial_reviews.editor_lyric_checks,null);
  assert.equal(prompts.length,2);
- assert.match(prompts[0].text,/Act as the independent critic/);
- assert.match(prompts[1].text,/Act as the independent editor/);
+ assert.match(prompts[0].text,/Act as the independent writer/);
+ assert.match(prompts[1].text,/Act as the independent critic/);
  assert.ok(prompts[1].text.includes(crowdedLyric));
 
  assert.deepEqual(prompts[0].schema.properties.lyric_checks.required,Object.keys(clearLyricChecks));
@@ -289,7 +291,7 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
  operations.length=0;
  const rewrite=steps.find(step=>step.step_key==="writing_draft");
  rewrite.status="pending";
- rewrite.evidence={creative_revision:{number:1,reviewer:"editor",artifact:crowdedLyric,findings:failure.p_text}};
+ rewrite.evidence={creative_revision:{number:1,reviewer:"critic",artifact:crowdedLyric,findings:failure.p_text}};
  proofStep.status="pending";
  const cleanLyric=`[Verse]\nIt slipped while you were turning.\nThe bowl broke on the step.\n\n[Chorus]\nLeave the porch light on.`;
  modelReply={status:"complete",artifact:cleanLyric,reason:""};
@@ -301,9 +303,10 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
  rewrite.status="passed";
  proofStep.status="passed";
  proofStep.output_text=cleanLyric;
- modelReply={verdict:"PASS",findings:"Review complete.",lyric_checks:clearLyricChecks};
+ modelReply=passingRead;
  assert.equal((await (await execute()).json()).review_failed,false);
  assert.equal(operations[1].body.p_result,"passed");
+ assert.deepEqual(Object.values(operations[1].body.p_evidence.editorial_consensus.receipts).map(read=>read.score),[9,9,9]);
  assert.ok(prompts.at(-1).text.includes(cleanLyric));
 
  operations.length=0;
@@ -319,7 +322,7 @@ test("automatic lyric review records repairs, reopens revision and passes the ex
  const repeat=await (await execute()).json();
  assert.equal(repeat.revision_cycle_reopened,true);
  assert.equal(operations.at(-1).body.p_result,"failed");
- assert.equal(prompts.length,previousPromptCount+2,"Only the critic and editor can review before ten rewrites");
+ assert.equal(prompts.length,previousPromptCount+2,"The editor does not review a version rejected by the critic");
 });
 
 test("drafts a visual brief with the idea and carries it to the reviewed shot",async t=>{
