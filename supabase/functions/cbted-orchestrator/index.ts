@@ -761,7 +761,23 @@ Deno.serve(async(request)=>{
     const result=await executeOne(user.token,user.id,song,null,true);
     return json({run_id,...result});
    }
-   return json(await executeOne(user.token,user.id,s,null,body.automatic===true));
+   const execution=executeOne(user.token,user.id,s,null,body.automatic===true);
+   // Slow extra-high Writing calls must outlive the connector request. The
+   // canonical claim and finish still run under the same owner credentials.
+   // Preserve the usual synchronous envelope whenever the step returns quickly.
+   if(s.run.workflow==="writing" && typeof globalThis.EdgeRuntime?.waitUntil==="function"){
+    const settled=execution.then(value=>({value}),error=>({error}));
+    globalThis.EdgeRuntime.waitUntil(settled.then(()=>undefined));
+    let timer;
+    const early=await Promise.race([settled,new Promise(resolve=>{
+     timer=setTimeout(()=>resolve(null),8000);
+    })]);
+    clearTimeout(timer);
+    if(early===null)return json({run_id:s.run.id,executed:false,in_progress:true});
+    if("error" in early)throw early.error;
+    return json(early.value);
+   }
+   return json(await execution);
   }
   if(path==="claim"){
    await requireRun(user.token,body.run_id);
