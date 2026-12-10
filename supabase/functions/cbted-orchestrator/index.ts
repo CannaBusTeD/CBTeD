@@ -4,7 +4,7 @@ import {AGENTS,buildPlan,authorisation,modelInstruction,parseImageSize,reviewPas
 import {inspectAudio,readReviewAudio} from "../_shared/audio-review.mjs";
 import {isLyricDraft,lyricStageDirection,lyricCheckSchema,lyricReviewResult} from "../_shared/lyric-review.mjs";
 import {requireWritingArtifact,resolveWritingSource} from "../_shared/writing-handoff.mjs";
-import {creativeCandidate,REWRITE_LIMIT,reviewDirection,reviewerPrompt,reviewStageArtifact,reviewWritingCandidate,revisionInput,scoreRewrites} from "../_shared/creative-review.mjs";
+import {creativeCandidate,editorialDraftRules,editorialRead,REWRITE_LIMIT,reviewEditorialSection,reviewerPrompt,reviewStageArtifact,reviewWritingCandidate,revisionInput,scoreRewrites} from "../_shared/creative-review.mjs";
 const ROOT=(Deno.env.get("SUPABASE_URL")||"").replace(/\/$/,"");
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function key(){
@@ -191,8 +191,10 @@ async function runText(prompt,imageData=null,isReview=false,revision=false,score
  const imageDataUrls=Array.isArray(imageData)?imageData:(imageData?[imageData]:[]);
  const secret=Deno.env.get("OPENAI_API_KEY"),model=EXPERT_TEXT_MODEL;
  if(!secret)throw Error("Text provider is not configured");
- const lyricReview=isReview==="lyrics";
+ const scoredReview=isReview==="editorial" || isReview==="editorial-lyrics";
+ const lyricReview=isReview==="lyrics" || isReview==="editorial-lyrics";
  const reviewFields={verdict:{type:"string",enum:["PASS","REPAIR","BLOCKED"]},findings:{type:"string"},
+   ...(scoredReview?{score:{type:["integer","null"]}}:{}),
    ...(lyricReview?{lyric_checks:lyricCheckSchema}:{})};
  const artifactFields={status:{type:"string",enum:["complete","blocked"]},artifact:{type:"string"},reason:{type:"string"},
    ...(includeVisualDraft?{visual_draft:{type:"string"}}:{})};
@@ -230,9 +232,11 @@ async function runText(prompt,imageData=null,isReview=false,revision=false,score
  }
  if(scoreVersions)return {entries:stage.entries,model,response_id:result.id};
  if(isReview){
-  if(!stage.findings?.trim()||!["PASS","REPAIR"].includes(stage.verdict))throw Error("Review lacks required input: "+String(stage.findings||"").slice(0,230));
-  const review=lyricReview?lyricReviewResult(stage):stage;
-  return {text:"VERDICT: "+review.verdict+"\n"+review.findings,provider:"openai-responses",model,response_id:result.id,lyric_checks:review.checks};
+  const reviewVerdicts=scoredReview?["PASS","REPAIR","BLOCKED"]:["PASS","REPAIR"];
+  if(!stage.findings?.trim()||!reviewVerdicts.includes(stage.verdict))throw Error("Review lacks required input: "+String(stage.findings||"").slice(0,230));
+  const review=lyricReview&&stage.verdict!=="BLOCKED"?lyricReviewResult(stage):stage;
+  return {text:"VERDICT: "+review.verdict+"\n"+review.findings,provider:"openai-responses",model,response_id:result.id,lyric_checks:review.checks,
+    ...(scoredReview?{score:stage.score}:{})};
  }
  if(stage.status!=="complete" || !stage.artifact?.trim() )throw Error("Stage did not produce a deliverable: "+String(stage.reason||"empty artifact").slice(0,230));
  return {text:stage.artifact,provider:"openai-responses",model,response_id:result.id,
@@ -426,7 +430,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
    return {executed:false,blocked:[{step:chosen.key,reason:"Cannot honestly review actual audio/video without a media-inspection adapter"}]};
  requireModelExecution(user,s,chosen);
  const actual=s.steps.find(x=>x.step_key===chosen.key);
- const direction=reviewDirection(chosen.key,s);
+ const editorial=editorialRead(chosen.key,s);
  const fullWriting=s.steps.some(row=>row.step_key==="writing_draft");
  const sameManuscriptCheck=fullWriting && chosen.key==="writing_proofread";
  const confirmedWriting=fullWriting && chosen.key==="writing_rewrite";
@@ -459,6 +463,8 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
  const lyricStage=writingSource && hasFullEditorialRun && isLyricDraft(s.run.workflow,src?.source?.source_kind,workingDraft?.output_text || writingSource.manuscript,s.run.instructions);
  const lyrics=lyricStage?{source:writingSource.manuscript,catalogue:await earlierLyrics(token,user,src?.source_id).catch(()=>null)}:null;
  let prompt=takePrompt(s,chosen,rulebook,original,projectRules,lyrics,writingSource);
+ const writerRules=editorialDraftRules(chosen.key);
+ if(writerRules)prompt+="\n\nWRITER RULES\n"+writerRules;
  if(visualDraftRules){
   prompt+="\nKeep artifact as the developed concept. In visual_draft, use the Visual Studio rules to write one or two provisional picture prompt sketches for that concept with subject, setting, framing and mood. Retain the creator's known continuity and style requirements. Name open questions for Writing and Storyboard. Leave shot selection, reference matching, timing and generation to their later reviewed stages. Use an empty visual_draft if the concept lacks a visual direction.";
  }
@@ -491,13 +497,9 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
    prompt+="\n\nACTUAL PRIVATE REFERENCE ATTACHMENTS: "+visualReferenceBundle.images.length+" owner-private images are attached to this same model request as input_image items immediately after the text, in the exact manifest order below. Inspect their pixel content for identity, wardrobe, styling and continuity. The reference_ids are identifiers for these attached files, not substitutes for them. Do not claim that only IDs were supplied. Return blocked only if an attachment itself cannot be visually read. Attachment manifest: "+JSON.stringify(visualReferenceBundle.manifest);
  }
  if(chosen.agent==="writing_synthesizer")prompt+="\nYou are the editor responsible for implementing the requested repairs yourself on the supplied working manuscript. Required changes are your assignment, not missing inputs. Apply the latest review feedback to the exact manuscript under revision. In an original commission you may replace entire sections to solve a structural fault. Remove production workflow language from the art, including cues about stopping for user interaction, approval gates, or publishing. Use a musical ending that serves the song. When the creator specifies named voices delivering the hook, write the exact hook in their sung parts. Return the full revised text as artifact.";
- const isReview=Boolean(direction)||sameManuscriptCheck||["writing_reviewer","image_reviewer","audio_reviewer"].includes(chosen.agent);
+ const isReview=Boolean(editorial)||sameManuscriptCheck||["writing_reviewer","image_reviewer","audio_reviewer"].includes(chosen.agent);
  const concept=other.find(row=>row.step_key==="idea_develop")?.output_text;
- if(direction){
-   const artifact=chosen.key.startsWith("idea_") ? concept : workingDraft?.output_text;
-   requireWritingArtifact(chosen.key,artifact);
-   prompt=reviewerPrompt(prompt,direction,artifact);
- }
+ if(editorial)requireWritingArtifact(chosen.key,editorial.section==="ideas" ? concept : workingDraft?.output_text);
  if(sameManuscriptCheck)prompt=reviewerPrompt(prompt,
    "Proofread the exact text for spelling, voice, source fidelity and sung cadence where applicable. Identify the line and repair if needed.",workingDraft?.output_text);
  prompt+=revisionInput(actual);
@@ -548,19 +550,33 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
  try{
    let result;
    const fullWritingReview=chosen.key==="writing_review" && hasFullEditorialRun;
+   const stoppedAttempt=s.attempts.find(row=>row.step_key===chosen.key && row.attempt_number===actual.attempt_number);
+   const stopped=stoppedAttempt?.evidence?.editorial_consensus?.verdict==="BLOCKED"?stoppedAttempt.evidence:null;
+   const savedCandidate=stopped?.creative_candidate;
+   const savedVisual=savedCandidate?.writer===chosen.key && ["visual","animation"].includes(chosen.studio);
    if(["incomplete","regrading"].includes(actual.evidence?.creative_scorecard?.status)){
      const saved=actual.evidence;
      result={text:saved.creative_candidate?.artifact,findings:saved.review_findings,rejected:true,provider:saved.provider,model:saved.model,
        response_id:saved.response_id,reviews:saved.editorial_reviews,reviewer:saved.reviewer,lyric_checks:saved.lyric_checks};
    }else if(selectedScorecard){
      result={text:selectedScorecard.winner.artifact,provider:"editorial-scorecard",model:null};
+   }else if(editorial){
+     const isIdeas=editorial.section==="ideas";
+     const previousKey=isIdeas?"idea_critique":"writing_critique";
+     const upstream=editorial.role==="editor"?other.find(row=>row.step_key===previousKey)?.evidence?.editorial_consensus:null;
+     result=await reviewEditorialSection({
+       section:editorial.section,through:editorial.role,previous:stopped?.editorial_consensus??upstream,prompt,
+       candidate:creativeCandidate(chosen.key,s,{},workingDraft,concept),
+       artifact:isIdeas?concept:workingDraft.output_text,
+       review:reviewPrompt=>runText(reviewPrompt,imageData,lyricStage ? "editorial-lyrics" : "editorial",Boolean(actual.evidence?.creative_revision)),
+     });
    }else if(fullWritingReview){
      const manuscript=workingDraft?.output_text;
      requireWritingArtifact("writing_proofread",manuscript);
      const isRevision=s.attempts.some(row=>row.step_key==="writing_review" && row.output_text?.startsWith("VERDICT: REPAIR"));
      result=await reviewWritingCandidate({
-       prompt,artifact:manuscript,
-       review:reviewPrompt=>runText(reviewPrompt,imageData,lyricStage ? "lyrics" : true,isRevision),
+       prompt,artifact:manuscript,candidate:creativeCandidate(chosen.key,s,{},workingDraft,concept),previous:stopped?.editorial_consensus,
+       review:reviewPrompt=>runText(reviewPrompt,imageData,lyricStage ? "editorial-lyrics" : "editorial",isRevision),
      });
    }else if(confirmedWriting && !approvedReplacement){
      result={text:workingDraft.output_text,provider:"verified-writing-handoff",model:null};
@@ -581,28 +597,18 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
    }else if(chosen.agent==="visual_tool_selector"){
      if(!visualToolInventory?.configured)throw Error("Image provider selection is blocked: OPENAI_API_KEY or CBTED_IMAGE_MODEL is not configured.");
      result={text:"Selected configured private image tool: "+visualToolInventory.provider+" / "+visualToolInventory.model+". This records tool selection only. Generation remains deferred to visual_generate_1 and still requires its separate approval; no image was generated and no credits were spent.",provider:"backend-config",model:visualToolInventory.model};
-    }else result=chosen.kind==="text"?await runText(prompt,imageData,isReview,Boolean(actual.evidence?.creative_revision) || ["writing_synthesizer","writing_reviewer","writing_proofreader"].includes(chosen.agent) && s.attempts.some(x=>x.step_key==="writing_review" && x.output_text?.startsWith("VERDICT: REPAIR")),null,null,Boolean(visualDraftRules)):await runImage(
+   }else if(savedVisual){
+     result={text:savedCandidate.artifact,provider:stopped.provider,model:stopped.model,response_id:stopped.response_id};
+   }else result=chosen.kind==="text"?await runText(prompt,imageData,isReview,Boolean(actual.evidence?.creative_revision) || ["writing_synthesizer","writing_reviewer","writing_proofreader"].includes(chosen.agent) && s.attempts.some(x=>x.step_key==="writing_review" && x.output_text?.startsWith("VERDICT: REPAIR")),null,null,Boolean(visualDraftRules)):await runImage(
     other.find(x=>x.step_key==="visual_prompt_"+chosen.key.split("_").pop())?.output_text||prompt,user,s.run.project_id,token,rules,soundtrack?.reference_ids||[]);
    if(writingSource)requireWritingArtifact(chosen.key,result.text);
-   if(["idea_critique","writing_critique"].includes(chosen.key) && direction && /^VERDICT: REPAIR\b/.test(result.text)){
-     const editorKey=chosen.key==="idea_critique" ? "idea_refine" : "writing_edit";
-     const editor=planned.steps.find(step=>step.key===editorKey);
-     if(editor){
-       const artifact=editorKey==="idea_refine" ? concept : workingDraft.output_text;
-       const editorPrompt=takePrompt(s,editor,rulebook,original,projectRules,lyrics,writingSource);
-       const editorResult=await runText(reviewerPrompt(editorPrompt,reviewDirection(editorKey,s),artifact)+
-         "\n\nThe critic recorded these findings. Judge the artifact in your own role.\n"+result.text,null,true,true);
-       result={...result,rejected:true,reviewer:"critic and editor",
-         findings:"VERDICT: REPAIR\nCritic\n"+result.text+"\n\nEditor\n"+editorResult.text,
-         reviews:{critic:result.text,critic_response_id:result.response_id,editor:editorResult.text,editor_response_id:editorResult.response_id}};
-     }
-   }
    if(chosen.kind==="text" && !result.rejected) {
-     result=await reviewStageArtifact({
-       step:chosen.key,prompt,result,images:imageData,
-       review:(reviewPrompt,images)=>runText(reviewPrompt,images,true,Boolean(actual.evidence?.creative_revision)),
-     });
-   }
+      result=await reviewStageArtifact({
+        step:chosen.key,prompt,result,images:imageData,candidate:savedVisual?savedCandidate:creativeCandidate(chosen.key,s,result,workingDraft,concept),
+        previous:stopped?.editorial_consensus,
+        review:(reviewPrompt,images)=>runText(reviewPrompt,images,"editorial",Boolean(actual.evidence?.creative_revision)),
+      });
+    }
    if(chosen.agent==="visual_prompt_writer"){
      const productionPrompt=String(result.text||"").trim();
      if(productionPrompt===chosen.key || productionPrompt.length<200)
@@ -610,7 +616,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
    }
    let reviewFailed=Boolean(!selectedScorecard && (result.rejected || (isReview&&!reviewPassed(result.text))));
    const reviewFindings=result.findings || (isReview && !selectedScorecard ? result.text : null);
-   const candidate=actual.evidence?.creative_candidate ||
+   const candidate=actual.evidence?.creative_candidate || (savedVisual?savedCandidate:null) ||
      (reviewFailed ? creativeCandidate(chosen.key,s,result,workingDraft,concept) : null);
    let scorecard=selectedScorecard;
    if(reviewFailed && candidate?.number===REWRITE_LIMIT && /^VERDICT: REPAIR\b/i.test(reviewFindings)){
@@ -619,14 +625,18 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
        previous:actual.evidence?.creative_scorecard,
        score:(role,versions,method,previousScores)=>runText(
          (method==="absolute" ? "Independently grade these ten rewrites as the "+role+". Use integer scores out of ten." :
-           "As the "+role+", reassess only these tied rewrites against one another. Score each out of ten. Compare concrete differences side by side and revisit your previous scores where the evidence warrants it.")+
+           method==="ranked" ? "As the "+role+", rank only these tied rewrites against each other. Give the strongest version 10, the next 9, and continue one point lower per place. Assign each place once and cite specific comparative evidence." :
+            "As the "+role+", reassess only these tied rewrites against one another. Score each out of ten. Compare concrete differences side by side and revisit your previous scores where the evidence warrants it.")+
          " Copy each rewrite number, stage key and attempt exactly. Assess quality, brief fidelity and the editorial evidence. Do not rewrite the work.\n"+
          JSON.stringify({brief:s.run.instructions,rules:projectRules,versions,previousScores}),imageData,false,true,versions),
      });
      reviewFailed=scorecard.status!=="selected";
    }
-   const scoreReason=scorecard?.status==="incomplete"
-     ? "The rewrite scorecard is incomplete. Resume scoring; recorded scores are kept." : null;
+   const reason=scorecard?.status==="incomplete"
+     ? "The rewrite scorecard is incomplete. Resume scoring. Recorded scores are kept."
+     : result.editorial_consensus?.verdict==="BLOCKED"
+       ? "The "+result.editorial_consensus.failedRole+" did not complete the assessment. Resume review when the prerequisite is available. The draft and completed assessments are kept."
+       : null;
    const acceptedText=scorecard?.status==="selected"
      ? (chosen.key==="writing_review" ? "EDITORIAL SCORECARD: rewrite "+scorecard.winner.number+" selected by combined scores." : scorecard.winner.artifact)
      : ["idea_refine","writing_proofread"].includes(chosen.key) && !reviewFailed
@@ -639,12 +649,13 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
      ...(earlyVisualDraft?{early_visual_draft:earlyVisualDraft}:{}),
      ...(result.reviewed_asset_id?{reviewed_asset_id:result.reviewed_asset_id}:{}),
      ...(result.reviews?{editorial_reviews:result.reviews}:{}),
+     ...(result.editorial_consensus?{editorial_consensus:result.editorial_consensus}:{}),
      ...(reviewFindings?{review_findings:reviewFindings}:{}),
      ...(actual.evidence?.creative_revision?{creative_revision:actual.evidence.creative_revision}:{}),
      ...(result.rejected?{reviewer:result.reviewer}:{}),
      ...(candidate?{creative_candidate:candidate}:{}),
      ...(scorecard?{creative_scorecard:scorecard}:{}),
-     ...(scoreReason?{reason:scoreReason}:{}),
+     ...(reason?{reason}:{}),
      ...(scorecard?.status==="selected"&&chosen.key==="writing_review"?{
        check:"three_role_scorecard",selected_manuscript:scorecard.winner.artifact,selected_review_round:scorecard.winner.number,
      }:{}),
@@ -658,7 +669,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
    return {
      executed:true,step:chosen.key,kind:chosen.kind,asset_id:result.asset_id||null,review_failed:reviewFailed,
      revision_cycle_reopened:receipt?.creative_revision_reopened===true,
-     ...(scoreReason ? {reason:scoreReason} : receipt?.reason ? {reason:receipt.reason}:{}),
+     ...(reason ? {reason} : receipt?.reason ? {reason:receipt.reason}:{}),
    };
  }catch(e){
    if(!finishing)await mutate("cbted_finish_production_step",{p_run:s.run.id,p_step:chosen.key,p_result:"failed",p_evidence:{...(actual.evidence?.creative_revision?{creative_revision:actual.evidence.creative_revision}:{}),reason:String(e.message||e).slice(0,300)}}).catch(()=>{});

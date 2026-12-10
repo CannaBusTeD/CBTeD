@@ -1,23 +1,28 @@
-const writingReviews = {
-  writing_critique: "Act as the critic. Find exact repetitions, clichés, formulaic phrasing, narrative gaps and any stage-specific fault. Cite the actual words and explain how they fail.",
-  writing_edit: "Act as the editor after the critic. Judge the actual draft as a whole, including movement, structure, repetition, audience and, for lyrics, sung cadence and breath. Report concrete repairs without rewriting.",
-};
+import { editorialRules } from "./editorial-rules/index.mjs";
 
-const ideaReviews = {
-  idea_critique: "Act as the critic of the developed concept. Find generic AI tropes, unsupported assumptions, unclear hooks and contradictions. Cite the actual wording.",
-  idea_refine: "Act as the editor after the critic. Judge whether the exact developed concept fulfils the creator's brief as a whole and can be carried forward by the writer. Return a verdict without replacing the concept.",
-};
-
+const writingReviews = { writing_critique: "critic", writing_edit: "editor" };
+const ideaReviews = { idea_critique: "critic", idea_refine: "editor" };
 const stageCriteria = {
-  story_storyboard: "Check the actual scene sequence for continuity, visual sameness, source fidelity and coverage of the selected recording's measured timing when supplied.",
-  animation_storyboard: "Check the actual sequence, inputs, shot continuity, camera and timing against the approved storyboard and real recording when supplied.",
-  animation_motion_plan: "Check each image-to-video prompt against the verified still and shot timing. Check feasible motion, framing, continuity, camera movement and drift from the approved image.",
+  story_storyboard: { section: "storyboard", detail: "Review the initial scene sequence against the exact approved source and available measured song timing." },
+  animation_storyboard: { section: "storyboard", detail: "Review the animation storyboard against the approved storyboard, verified inputs and actual recording when supplied." },
+  animation_motion_plan: { section: "video-prompts", detail: "Review the prompts against the exact stills and measured shot timing supplied for this stage." },
 };
 
-export const reviewDirection = (step, state) =>
-  ideaReviews[step] || (state.steps.some(row => row.step_key === "writing_draft") ? writingReviews[step] : null);
+export function editorialDraftRules(step) {
+  const section = { idea_develop: "ideas", writing_draft: "writing", writing_rewrite: "writing" }[step] ?? stageCriteria[step]?.section;
+  return section ? editorialRules[section].writer : null;
+}
+
+export function editorialRead(step, state) {
+  if (ideaReviews[step]) return { section: "ideas", role: ideaReviews[step] };
+  if (writingReviews[step] && state.steps.some(row => row.step_key === "writing_draft")) {
+    return { section: "writing", role: writingReviews[step] };
+  }
+  return null;
+}
 
 export const REWRITE_LIMIT = 10;
+export const EDITORIAL_SCORE_FLOOR = 9;
 
 export function creativeCandidate(key, state, result, manuscript, concept) {
   let writer;
@@ -55,7 +60,7 @@ export async function scoreRewrites({ candidate, attempts, previous, score }) {
   if (candidate.number !== REWRITE_LIMIT || ordered.some(version => !version)) {
     return { status: "incomplete", versions: ordered.filter(Boolean), scores: {} };
   }
-  const scores = await ballots(ordered, previous?.scores, score, false);
+  const scores = await ballots(ordered, previous?.scores, score, "absolute");
   if (roles.some(role => !scores[role])) return { status: "incomplete", versions: ordered, scores };
   const initial = grade(ordered, scores);
   const result = {
@@ -63,34 +68,54 @@ export async function scoreRewrites({ candidate, attempts, previous, score }) {
     rounds: [], leaders: initial.leaders.map(version => version.number), winner: null,
   };
   let leaders = initial.leaders;
+  let stalled = false;
   for (const round of previous?.rounds ?? []) {
-    if (leaders.length === 1 || !roles.every(role => validScores(round.scores?.[role]?.entries, leaders))) break;
-    const graded = grade(leaders, round.scores);
-    result.rounds.push({ scores: round.scores, totals: graded.totals });
-    leaders = graded.leaders;
+    const method = round.method ?? "relative";
+    if (leaders.length === 1 || !roles.every(role => validScores(round.scores?.[role]?.entries, leaders, method))) break;
+    const outcome = rankRound(leaders, round.scores, method);
+    result.rounds.push(outcome.receipt);
+    stalled = outcome.leaders.length === leaders.length;
+    leaders = outcome.leaders;
   }
   result.leaders = leaders.map(version => version.number);
   if (leaders.length === 1) return { ...result, status: "selected", winner: leaders[0] };
-  // Store the complete initial ballot first. Each later claim can add one round.
+  // Persist all thirty absolute scores before starting a relative round.
   if (!roles.every(role => validScores(previous?.scores?.[role]?.entries, ordered))) return result;
-  const relative = await ballots(leaders, previous.pendingScores, score, true, result.rounds.at(-1)?.scores ?? scores);
-  if (roles.some(role => !relative[role])) return { ...result, status: "incomplete", pendingScores: relative };
-  const graded = grade(leaders, relative);
-  result.rounds.push({ scores: relative, totals: graded.totals });
-  result.leaders = graded.leaders.map(version => version.number);
-  return graded.leaders.length === 1
-    ? { ...result, status: "selected", winner: graded.leaders[0] }
+  const method = stalled ? "ranked" : "relative";
+  const saved = (previous.pendingMethod ?? "relative") === method ? previous.pendingScores : undefined;
+  const relative = await ballots(leaders, saved, score, method, result.rounds.at(-1)?.scores ?? scores);
+  if (roles.some(role => !relative[role])) return { ...result, status: "incomplete", pendingScores: relative, pendingMethod: method };
+  const outcome = rankRound(leaders, relative, method);
+  result.rounds.push(outcome.receipt);
+  result.leaders = outcome.leaders.map(version => version.number);
+  return outcome.leaders.length === 1
+    ? { ...result, status: "selected", winner: outcome.leaders[0] }
     : result;
 }
 
-async function ballots(versions, previous, score, relative, lastRound) {
+function rankRound(versions, scores, method) {
+  const { totals, leaders } = grade(versions, scores);
+  const receipt = { method, scores, totals, combinedLeaders: leaders.map(version => version.number) };
+  if (method !== "ranked" || leaders.length === 1) return { receipt, leaders };
+  // All three ordered ballots count in the combined ranking above. If their
+  // combined ranks still tie, the senior editor's strict ordering decides.
+  const seniorChoice = scores.editor.entries
+    .filter(entry => leaders.some(version => version.number === entry.rewrite))
+    .sort((left, right) => right.score - left.score)[0];
+  return {
+    receipt: { ...receipt, resolution: "senior-editor-after-equal-combined-ranks", selectedRewrite: seniorChoice.rewrite },
+    leaders: leaders.filter(version => version.number === seniorChoice.rewrite),
+  };
+}
+
+async function ballots(versions, previous, score, method, lastRound) {
   const entries = await Promise.all(roles.map(async role => {
     try {
       const saved = previous?.[role];
-      if (validScores(saved?.entries, versions)) return [role, saved];
+      if (validScores(saved?.entries, versions, method)) return [role, saved];
       const priorEntries = lastRound?.[role]?.entries.filter(entry => versions.some(version => version.number === entry.rewrite));
-      const receipt = await score(role, versions, relative ? "relative" : "absolute", priorEntries);
-      if (validScores(receipt?.entries, versions)) return [role, receipt];
+      const receipt = await score(role, versions, method, priorEntries);
+      if (validScores(receipt?.entries, versions, method)) return [role, receipt];
     } catch {
       // The other valid receipts are still persisted with the attempt.
     }
@@ -106,7 +131,9 @@ function grade(versions, scores) {
   return { totals, leaders: versions.filter((_, index) => totals[index] === highest) };
 }
 
-function validScores(entries, versions) {
+function validScores(entries, versions, method) {
+  if (method === "ranked" && (!Array.isArray(entries) || new Set(entries.map(entry => entry?.score)).size !== versions.length ||
+    entries.some(entry => !Number.isInteger(entry?.score) || entry.score < 11 - versions.length))) return false;
   return Array.isArray(entries) && entries.length === versions.length && versions.every(version =>
     entries.filter(entry => entry?.rewrite === version.number && entry.step === version.step &&
       entry.attempt === version.attempt && typeof entry.reason === "string" && entry.reason.trim() && Number.isInteger(entry.score) && entry.score >= 0 && entry.score <= 10).length === 1,
@@ -121,51 +148,83 @@ export function revisionInput(step) {
 }
 
 const independentVerdict = "\nReturn PASS only when no material problem remains. Return REPAIR for concrete problems, with exact evidence and an actionable change for each. Use BLOCKED for an unavailable prerequisite. Do not rewrite the work.";
+const scoredVerdict = "\nIndependently score this exact version from 0 to 10. A PASS requires at least 9/10 and no material fault. Any score below 9/10 must include specific evidence and a repair. Use a null score only when blocked by a missing prerequisite.";
 
-export function reviewerPrompt(base, direction, artifact) {
-  return base + "\n\n" + direction + independentVerdict + "\n\nEXACT WORK UNDER REVIEW\n" + artifact;
+export function reviewerPrompt(base, direction, artifact, scored = false) {
+  return base + "\n\n" + direction + independentVerdict + (scored ? scoredVerdict : "") + "\n\nEXACT WORK UNDER REVIEW\n" + artifact;
 }
 
-export async function reviewWritingCandidate({ prompt, artifact, review }) {
-  const directions = {
-    critic: "Act as the independent critic. Review meaning, structure, repetition, contemporary register and sung cadence on the exact manuscript. Cite material faults.",
-    editor: "Act as the independent editor. Assess the complete exact manuscript against the brief and every locked requirement. Check sung flow, breath, stress, register and deliberate returns.",
-  };
-  const completed = await Promise.allSettled(Object.values(directions).map(direction =>
-    review(reviewerPrompt(prompt, direction, artifact)),
-  ));
-  const results = completed.map(receipt => receipt.status === "fulfilled" ? receipt.value : null);
-  const [critic, editor] = results;
-  const reviews = {
-    critic: critic?.text ?? null,
-    critic_response_id: critic?.response_id ?? null,
-    critic_lyric_checks: critic?.lyric_checks ?? null,
-    editor: editor?.text ?? null,
-    editor_response_id: editor?.response_id ?? null,
-    editor_lyric_checks: editor?.lyric_checks ?? null,
-  };
-  const verdicts = results.map(result => result?.text?.match(/^VERDICT: (PASS|REPAIR)\b/)?.[1]);
-  const verdict = verdicts.includes(undefined) ? "BLOCKED" : verdicts.includes("REPAIR") ? "REPAIR" : "PASS";
-  const missing = "No completed verdict was received.";
-  const findings = "VERDICT: " + verdict + "\n\nCritic\n" + (critic?.text ?? missing) +
-    "\n\nEditor\n" + (editor?.text ?? missing);
+function verdictFor(receipt) {
+  const verdict = receipt?.text?.match(/^VERDICT: (PASS|REPAIR|BLOCKED)\s*\n\s*\S/)?.[1];
+  const valid = Number.isInteger(receipt?.score) && receipt.score >= 0 && receipt.score <= 10;
+  if (verdict === "BLOCKED" || !valid || !verdict) return "BLOCKED";
+  return verdict === "REPAIR" || receipt.score < EDITORIAL_SCORE_FLOOR ? "REPAIR" : "PASS";
+}
+
+function versionLink(candidate) {
+  if (!candidate) return null;
+  const { writer, number, step, attempt } = candidate;
+  return { writer, number, step, attempt };
+}
+
+function sameVersion(left, right) {
+  return Boolean(left && right && left.writer === right.writer && left.number === right.number &&
+    left.step === right.step && left.attempt === right.attempt);
+}
+
+export async function reviewEditorialSection({ section, prompt, artifact, candidate, review, through = "editor", previous }) {
+  const version = versionLink(candidate);
+  const saved = sameVersion(previous?.version, version) ? previous.receipts : {};
+  const receipts = {};
+  let failedRole = null;
+  let verdict = "PASS";
+  for (const role of roles) {
+    let receipt = saved?.[role];
+    if (verdictFor(receipt) !== "PASS") {
+      try {
+        receipt = await review(reviewerPrompt(prompt, "Act as the independent " + role + ". " + editorialRules[section][role], artifact, true));
+      } catch {
+        receipt = { text: "VERDICT: BLOCKED\nThe review provider did not return a completed assessment." };
+      }
+    }
+    receipts[role] = receipt;
+    verdict = verdictFor(receipt);
+    if (verdict !== "PASS") {
+      failedRole = role;
+      break;
+    }
+    if (role === through) break;
+  }
+  const reviews = Object.fromEntries(roles.flatMap(role => [
+    [role, receipts[role]?.text ?? null],
+    [`${role}_score`, receipts[role]?.score ?? null],
+    [`${role}_response_id`, receipts[role]?.response_id ?? null],
+    [`${role}_lyric_checks`, receipts[role]?.lyric_checks ?? null],
+  ]));
+  const findings = "VERDICT: " + verdict + "\n\n" + Object.entries(receipts).map(([role, receipt]) =>
+    role + (Number.isInteger(receipt?.score) ? " " + receipt.score + "/10" : "") + "\n" +
+    (receipt?.text ?? "No completed assessment was received.")).join("\n\n");
+  const last = Object.values(receipts).at(-1) ?? {};
   return {
-    ...(critic ?? editor ?? {}), text: findings, findings, reviews,
-    rejected: verdict !== "PASS", reviewer: "critic and editor",
+    ...last, text: findings, findings, reviews,
+    editorial_consensus: { version, receipts, through, verdict, failedRole },
+    rejected: verdict !== "PASS", reviewer: failedRole,
   };
 }
 
-export async function reviewStageArtifact({ step, prompt, result, review, images }) {
-  const criteria = stageCriteria[step];
-  if (!criteria) return result;
-  const critic = await review(reviewerPrompt(prompt, "Act as the critic. Identify formulaic AI imagery or phrasing and concrete execution problems. " + criteria, result.text), images);
-  const reviews = { critic: critic.text, critic_response_id: critic.response_id };
-  const editor = await review(reviewerPrompt(prompt, "Act as the editor. Independently judge the work as a whole. " + criteria, result.text), images);
-  reviews.editor = editor.text;
-  reviews.editor_response_id = editor.response_id;
-  if (/^VERDICT: PASS\b/.test(critic.text) && /^VERDICT: PASS\b/.test(editor.text)) return { ...result, reviews };
+export function reviewWritingCandidate(input) {
+  return reviewEditorialSection({ ...input, section: "writing" });
+}
+
+export async function reviewStageArtifact({ step, prompt, result, review, images, candidate, previous }) {
+  const stage = stageCriteria[step];
+  if (!stage) return result;
+  const checks = await reviewEditorialSection({
+    section: stage.section, prompt: prompt + "\n\n" + stage.detail, artifact: result.text, candidate, previous,
+    review: assessment => review(assessment, images),
+  });
   return {
-    ...result, rejected: true, reviewer: "critic and editor", reviews,
-    findings: "VERDICT: REPAIR\nCritic\n" + critic.text + "\n\nEditor\n" + editor.text,
+    ...result, reviews: checks.reviews, editorial_consensus: checks.editorial_consensus,
+    ...(checks.rejected ? { rejected: true, reviewer: checks.reviewer, findings: checks.findings } : {}),
   };
 }

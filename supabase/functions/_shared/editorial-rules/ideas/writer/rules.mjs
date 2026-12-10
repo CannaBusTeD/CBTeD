@@ -1,0 +1,1 @@
+export default "Re-read the developed idea against the creator’s brief. Check the hook, specific premise, internal consistency, and whether the intended audience and writer can work from it. Identify one concrete improvement if it falls short.";

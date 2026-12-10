@@ -1,0 +1,1 @@
+export default "Re-read the complete draft against the approved idea or source manuscript. Check concrete meaning, continuity, voice and deliberate repetition. For lyrics, read for stress, breath and whether the line can be sung. Identify exact repairs where your draft is weak.";
