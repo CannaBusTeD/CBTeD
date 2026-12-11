@@ -5,7 +5,8 @@ import {inspectAudio,readReviewAudio} from "../_shared/audio-review.mjs";
 import {isLyricDraft,lyricStageDirection,lyricCheckSchema,lyricReviewResult} from "../_shared/lyric-review.mjs";
 import {requireWritingArtifact,resolveWritingSource} from "../_shared/writing-handoff.mjs";
 import {creativeCandidate,editorialDraftRules,editorialRead,REWRITE_LIMIT,reviewEditorialSection,reviewerPrompt,reviewStageArtifact,reviewWritingCandidate,revisionInput,scoreRewrites} from "../_shared/creative-review.mjs";
-import {checkpointedEditorialRequest,EditorialCheckpointSaved,managedEditorialStep,ORPHANED_TEXT_AFTER_MS} from "../_shared/editorial-execution.mjs";
+import {checkpointedEditorialRequest,EditorialCheckpointSaved,editorialModelTimeRemaining,managedEditorialStep,ORPHANED_TEXT_AFTER_MS} from "../_shared/editorial-execution.mjs";
+const WORKER_STARTED_AT=Date.now();
 const ROOT=(Deno.env.get("SUPABASE_URL")||"").replace(/\/$/,"");
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function key(){
@@ -585,7 +586,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
    const modelText=runText.bind(null,checkpoint ? checkpointedEditorialRequest(saved.replies,async(key,value)=>{
      const persisted=await checkpoint("save",key,value);
      if(!persisted.accepted)throw Error("The exact editorial reply could not be checkpointed.");
-   },requestModel) : null);
+   },requestModel,()=>editorialModelTimeRemaining(WORKER_STARTED_AT)) : null);
    const candidateState=saved ? {...s,steps:s.steps.map(step=>step.step_key===chosen.key
      ? {...step,attempt_number:saved.first_attempt-1} : step)} : s;
    let result;

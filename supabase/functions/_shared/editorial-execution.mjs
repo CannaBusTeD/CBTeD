@@ -6,6 +6,13 @@ export class EditorialProviderTimeout extends Error {
 }
 
 export const ORPHANED_TEXT_AFTER_MS = 7 * 60 * 1000;
+const MAX_REQUEST_MS = 85_000;
+
+export function editorialModelTimeRemaining(workerStartedAt, now = Date.now()) {
+  // Supabase can reuse an isolate for multiple requests. Keep time for a
+  // checkpoint and the canonical stage update before its 150s hosted limit.
+  return Math.max(0, Math.min(MAX_REQUEST_MS, 125_000 - (now - workerStartedAt)));
+}
 
 export function managedEditorialStep(step) {
   return step?.kind === "text" && !["audio_reviewer", "image_reviewer", "video_reviewer", "release_auditor", "publish_verifier"].includes(step.agent);
@@ -13,7 +20,7 @@ export function managedEditorialStep(step) {
 
 // Each worker makes at most one fresh Responses call. Completed replies are
 // stored in CBTeD's private database and can be replayed by the next worker.
-export function checkpointedEditorialRequest(saved, persist, send, timeoutMs = 85_000) {
+export function checkpointedEditorialRequest(saved, persist, send, timeoutMs = MAX_REQUEST_MS) {
   let submitted = false;
   return async function request(body) {
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(body)));
@@ -21,9 +28,13 @@ export function checkpointedEditorialRequest(saved, persist, send, timeoutMs = 8
     const previous = saved[key];
     if (previous?.response) return { response: previous.response, effort: previous.effort };
     if (submitted) throw new EditorialCheckpointSaved();
+    const available = typeof timeoutMs === "function" ? timeoutMs() : timeoutMs;
+    if (typeof timeoutMs === "function" && available < (previous?.timed_out ? 70_000 : 35_000)) {
+      throw new EditorialCheckpointSaved();
+    }
     submitted = true;
     const effort = previous?.timed_out ? "medium" : "high";
-    const signal = AbortSignal.timeout(timeoutMs);
+    const signal = AbortSignal.timeout(available);
     let response;
     try {
       response = await send({ ...body, reasoning: { effort } }, signal);

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { buildPlan } from "../supabase/functions/_shared/production.mjs";
-import { checkpointedEditorialRequest, EditorialCheckpointSaved, EditorialProviderTimeout } from "../supabase/functions/_shared/editorial-execution.mjs";
+import { checkpointedEditorialRequest, EditorialCheckpointSaved, EditorialProviderTimeout, editorialModelTimeRemaining } from "../supabase/functions/_shared/editorial-execution.mjs";
 
 const owner = "00000000-0000-4000-8000-000000000001";
 const project = "00000000-0000-4000-8000-000000000002";
@@ -254,6 +254,19 @@ test("a timed-out model checkpoint retries once with a changed workload and reco
   assert.equal(finished.effort,"medium");
   const reused=await checkpointedEditorialRequest(receipts,persist,async()=>assert.fail("Reissued an already completed model call"))(body);
   assert.deepEqual(reused,finished);
+});
+
+test("a reused worker reserves time to checkpoint and yields without sending on an almost-expired worker", async () => {
+  const booted = 2_000;
+  assert.equal(editorialModelTimeRemaining(booted,booted+75_000),50_000);
+  assert.equal(editorialModelTimeRemaining(booted,booted+10_000),85_000);
+  let sent=0;
+  const request=checkpointedEditorialRequest({},async()=>{},async()=>{
+    sent++;
+    return {id:"provider-response",status:"completed"};
+  },()=>editorialModelTimeRemaining(booted,booted+95_000));
+  await assert.rejects(request({store:false}),EditorialCheckpointSaved);
+  assert.equal(sent,0);
 });
 
 test("an ideas-only version commissions a new draft and the critic receives its exact saved text", async t => {
