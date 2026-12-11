@@ -218,12 +218,33 @@ async function claim(user,body){
  if(!response.ok)throw Error(String(data.message||"Generation cannot start").slice(0,250));
  return data;
 }
+async function saveSunoSubmissionClips(user,job,task,provided){
+ if(job.provider!=="suno"||job.kind!=="audio"){
+  if(provided!==undefined)throw Error("Recording pairs only apply to Suno audio jobs");
+  return;
+ }
+ const query={id:"eq."+job.id,job_id:"eq."+job.id,owner_id:"eq."+user,event:"eq.suno_submission_clips",select:"details"};
+ // One append-only receipt per job. Repeating the same submission returns
+ // the existing pair, even if the first caller lost its acknowledgement.
+ if(provided!==undefined){
+  if(!Array.isArray(provided)||provided.length!==2||new Set(provided).size!==2||provided.some(id=>typeof id!=="string"||!UUID.test(id)))
+   throw Error("A Suno submission pair requires two distinct provider recording IDs");
+  await db("cbted_media_job_events","POST",{on_conflict:"id"},{id:job.id,job_id:job.id,owner_id:user,event:"suno_submission_clips",
+   details:{provider_job_id:task,clip_ids:provided}},"resolution=ignore-duplicates,return=representation");
+ }
+ const [receipt]=await db("cbted_media_job_events","GET",query);
+ if(provided!==undefined&&!receipt)throw Error("The Suno recording pair could not be read back");
+ if(receipt&&(receipt.details.provider_job_id!==task || provided!==undefined && JSON.stringify(receipt.details.clip_ids)!==JSON.stringify(provided)))
+  throw Error("The saved Suno recording pair conflicts with this submission");
+}
 async function submitted(user,body){
  const job=await ownedJob(user,body.job_id);
  const task=String(body.provider_job_id||"").trim();
  if(task.length<3||task.length>500)throw Error("Actual provider generation task ID required");
- if(job.status==="submitted"&&job.provider_job_id===task)return {status:"submitted",job_id:job.id};
- if(job.status!=="claimed")throw Error("The job must be claimed before submitting to the provider");
+ const alreadySubmitted=job.status==="submitted"&&job.provider_job_id===task;
+ if(job.status!=="claimed"&&!alreadySubmitted)throw Error("The job must be claimed before submitting to the provider");
+ await saveSunoSubmissionClips(user,job,task,body.provider_clip_ids);
+ if(alreadySubmitted)return {status:"submitted",job_id:job.id};
  const rows=await db("cbted_media_jobs","PATCH",{id:"eq."+job.id,owner_id:"eq."+user,status:"eq.claimed"},
   {provider_job_id:task,status:"submitted",submitted_at:new Date().toISOString(),updated_at:new Date().toISOString()});
  if(!rows?.[0])throw Error("The generation job changed status");
@@ -537,4 +558,3 @@ Deno.serve(async(request)=>{
   return result({error:reason},status);
  }
 });
-
