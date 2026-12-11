@@ -402,7 +402,7 @@ async function reviewSoundtrack(token,s,step,rulebook,projectRules){
  const brief={instructions:s.run.instructions,direction:s.steps.find(x=>x.step_key==="audio_direction" && x.status==="passed")?.output_text,manuscript:s.steps.find(x=>x.step_key==="writing_review" && x.status==="passed")?.evidence?.selected_manuscript || s.steps.find(x=>x.step_key==="writing_proofread" && x.status==="passed")?.output_text};
  return inspectAudio({audio,brief,rules:rulebook+"\n"+projectRules,assetId:asset.id,model:Deno.env.get("CBTED_AUDIO_REVIEW_MODEL")||"gpt-audio-1.5",request:body=>requestJSON("https://api.openai.com/v1/chat/completions",{Authorization:"Bearer "+secret,"content-type":"application/json"},"POST",body)});
 }
-async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
+async function executeOne(token,user,s,delegatedOperation=null,automatic=false,onClaim=null){
  const mutate=delegatedOperation || ((name,params)=>{
    const {expected_attempt,...body}=params;
    return automatic && name==="cbted_claim_production_step"
@@ -546,6 +546,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false){
    prompt=takePrompt(input,chosen,rulebook,original,projectRules,lyrics,writingSource);
  }
  await mutate("cbted_claim_production_step",{p_run:s.run.id,p_step:chosen.key,expected_attempt:actual.attempt_number});
+ if(chosen.kind==="text")onClaim?.(chosen.key);
  let finishing=false;
  try{
    let result;
@@ -772,23 +773,26 @@ Deno.serve(async(request)=>{
     const result=await executeOne(user.token,user.id,song,null,true);
     return json({run_id,...result});
    }
-   const execution=executeOne(user.token,user.id,s,null,body.automatic===true);
-   // Slow extra-high Writing calls must outlive the connector request. The
-   // canonical claim and finish still run under the same owner credentials.
-   // Preserve the usual synchronous envelope whenever the step returns quickly.
-   if(s.run.workflow==="writing" && typeof globalThis.EdgeRuntime?.waitUntil==="function"){
+   const working=s.steps.find(step=>step.status==="in_progress" && step.kind==="text");
+   if(working)return json({run_id:s.run.id,executed:false,in_progress:true,step:working.step_key});
+   const pending=s.steps.find(step=>step.status==="pending");
+   if(pending?.kind==="text" && typeof globalThis.EdgeRuntime?.waitUntil==="function"){
+    // Only acknowledge background work after the exact step is durably claimed.
+    // Ideas, Writing and visual editorial reads can all outlive this request.
+    let observeClaim;
+    const claimed=new Promise(resolve=>{observeClaim=resolve;});
+    const execution=executeOne(user.token,user.id,s,null,body.automatic===true,observeClaim);
     const settled=execution.then(value=>({value}),error=>({error}));
     globalThis.EdgeRuntime.waitUntil(settled.then(()=>undefined));
     let timer;
-    const early=await Promise.race([settled,new Promise(resolve=>{
-     timer=setTimeout(()=>resolve(null),8000);
-    })]);
+    const timeout=new Promise(resolve=>{timer=setTimeout(resolve,8000);});
+    const early=await Promise.race([settled,Promise.all([claimed,timeout]).then(([step])=>({step}))]);
     clearTimeout(timer);
-    if(early===null)return json({run_id:s.run.id,executed:false,in_progress:true});
+    if("step" in early)return json({run_id:s.run.id,executed:false,in_progress:true,step:early.step});
     if("error" in early)throw early.error;
     return json(early.value);
    }
-   return json(await execution);
+   return json(await executeOne(user.token,user.id,s,null,body.automatic===true));
   }
   if(path==="claim"){
    await requireRun(user.token,body.run_id);
