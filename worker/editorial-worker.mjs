@@ -96,7 +96,14 @@ export async function runWorkerTick(config, request = fetch, { deadline = () => 
   if (!job) return false;
   if (!LEASE_ID.test(job.lease)) throw Error("Studio did not return a valid worker lease.");
   const path = join(config.spool, `${job.lease}.json`);
-  const result = await providerResult(config, job.request, request, deadline());
+  const heartbeat = setInterval(() => { void gateway(config, "ping", {}, request).catch(() => {}); }, 25_000);
+  heartbeat.unref();
+  let result;
+  try {
+    result = await providerResult(config, job.request, request, deadline());
+  } finally {
+    clearInterval(heartbeat);
+  }
   await writeFile(`${path}.tmp`, JSON.stringify(result), { flag: "wx", mode: 0o600, flush: true });
   await rename(`${path}.tmp`, path);
   const receipt = await gateway(config, "finish", { lease: job.lease, result }, request);
