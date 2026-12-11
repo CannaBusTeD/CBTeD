@@ -10,7 +10,7 @@ const noImport=code.replace(/^import \{[^\n]+\} from "[^"]+";\s*/gm,"");
 const project="11111111-1111-4111-8111-111111111111";
 const userId="22222222-2222-4222-8222-222222222222";
 const fakeJob="33333333-3333-4333-8333-333333333333";
-let serve,jobRecord=null,dbWrites=0,upstreamCalls=0;
+let serve,jobRecord=null,dbWrites=0,upstreamCalls=0,sunoReceipt=null;
 const validUrl="https://testing.supabase.co";
 async function fakeFetch(url,params={}){
  const u=new URL(String(url)),path=u.pathname,method=params.method||"GET";
@@ -23,7 +23,13 @@ async function fakeFetch(url,params={}){
    if(method==="PATCH"){dbWrites++;Object.assign(jobRecord,JSON.parse(params.body));return new Response(JSON.stringify([jobRecord]),{status:200});}
    return new Response(JSON.stringify(jobRecord?[jobRecord]:[]),{status:200});
   }
-  if(table==="cbted_media_job_events"){dbWrites++;return new Response(JSON.stringify([{id:"event"}]),{status:201});}
+  if(table==="cbted_media_job_events"){
+   if(method==="GET")return Response.json(sunoReceipt?[sunoReceipt]:[]);
+   dbWrites++;
+   const event=JSON.parse(params.body);
+   if(event.event==="suno_submission_clips"&&!sunoReceipt)sunoReceipt=event;
+   return Response.json([{id:"event"}],{status:201});
+  }
   if(table==="assets")return new Response("[]",{status:200});
   if(table==="production_runs")return new Response("[]",{status:200});
   if(table==="cbted_claim_media_job")return new Response(JSON.stringify({claimed:false,approval_required:true}),{status:200});
@@ -109,4 +115,20 @@ test("Suno music and ElevenLabs narration are stored as audio jobs",async()=>{
   assert.equal(body.job.kind,"audio");
   assert.equal(body.job.status,"awaiting_approval");
  }
+});
+
+test("the one Suno submission preserves both exact recording IDs and rejects a changed pair",async()=>{
+ const primary="44444444-4444-4444-8444-444444444444";
+ const sibling="55555555-5555-4555-8555-555555555555";
+ Object.assign(jobRecord,{provider:"suno",kind:"audio",status:"claimed",provider_job_id:null});
+ const submit={job_id:fakeJob,provider_job_id:primary,provider_clip_ids:[primary,sibling]};
+ assert.equal((await call("submitted",{...submit,provider_clip_ids:[primary,primary]})).status,400);
+ assert.equal(jobRecord.status,"claimed");
+ assert.equal((await call("submitted",submit)).status,200);
+ assert.equal(jobRecord.provider_job_id,primary);
+ assert.deepEqual(sunoReceipt.details,{provider_job_id:primary,clip_ids:[primary,sibling]});
+ assert.equal((await call("submitted",submit)).status,200);
+ assert.equal((await call("submitted",{...submit,provider_clip_ids:[sibling,primary]})).status,400);
+ assert.deepEqual(sunoReceipt.details.clip_ids,[primary,sibling]);
+ assert.equal(upstreamCalls,0);
 });
