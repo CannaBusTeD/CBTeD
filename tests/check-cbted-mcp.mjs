@@ -7,7 +7,7 @@ import { isVideoEditorTool, runVideoEditorTool, videoEditorTools } from "../supa
 
 const root = "../supabase/functions/cbted-mcp/";
 const moduleText=readFileSync(new URL(root+"index.ts",import.meta.url),"utf8");
-const docs=Array.from({length:11},(_,i)=>{
+const docs=Array.from({length:12},(_,i)=>{
  const text=readFileSync(new URL(root+"rule-"+(i+1)+".ts",import.meta.url),"utf8");
  return JSON.parse(text.replace(/^export const document = /,"").trim().replace(/;$/,""));
 });
@@ -105,7 +105,7 @@ const rpc=async(method,params={},auth=false)=>{
 };
 const health=await (await handler(new Request(base))).json();
 assert.equal(health.status,"online");
-assert.equal(health.rule_documents,11);
+assert.equal(health.rule_documents,12);
 const meta=await(await handler(new Request(base+"/.well-known/oauth-protected-resource"))).json();
 assert.equal(meta.resource,base);
 assert.equal(meta.authorization_servers[0],"https://"+projectRef+".supabase.co/auth/v1");
@@ -150,7 +150,8 @@ const audioRules=await rpc("tools/call",{name:"cbted_get_rulebook",arguments:{st
 assert.equal(audioRules.result.isError,false);
 const audioDocuments=JSON.parse(audioRules.result.content[0].text).documents;
 assert.deepEqual(audioDocuments.map(document=>document.path),[
-  "core/CBTeD_Workflow.md","audio/Logic_Pro_Production.md","audio/Recording_Mixing_Reference.md"
+  "core/CBTeD_Workflow.md","audio/Logic_Pro_Production.md","audio/Recording_Mixing_Reference.md",
+  "audio/Instrument_Effect_Starting_Presets.md"
 ]);
 for (const document of audioDocuments.slice(1)) {
   const raw=readFileSync(new URL("../"+document.path, import.meta.url));

@@ -315,7 +315,7 @@ async function runTool(name,a,token,user){
    if(studio==="writing")paths.push("writing/Writing_Studio.md","writing/Lyric_Master.md");
    if(studio==="visual")paths.push("visual/Visual_Studio.md","visual/sources/Image_Generation_Workflow.md","visual/Visual_Studio_Operating_Procedure.md");
    if(studio==="animation")paths.push("animation/Animation_Studio.md","animation/sources/Image_to_Video_Prompt_Master_Guide.md","animation/sources/Original_Image_to_Video_Guide_Archive.txt");
-   if(studio==="audio")paths.push("audio/Logic_Pro_Production.md","audio/Recording_Mixing_Reference.md");
+   if(studio==="audio")paths.push("audio/Logic_Pro_Production.md","audio/Recording_Mixing_Reference.md","audio/Instrument_Effect_Starting_Presets.md");
    return {studio,source:"Pinned verbatim GitHub source snapshot",documents:paths.map(path=>({path,sha:RULEBOOK[path].sha,content:RULEBOOK[path].content})),execution_role:"ChatGPT performs creative operations using its own available native tools. MCP only supplies instructions and project state. Follow the full authoritative rules; no shortcut to a prompt-only substitute."};
  }
  if(name==="cbted_list_projects"){
