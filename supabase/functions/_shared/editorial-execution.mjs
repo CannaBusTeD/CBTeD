@@ -9,6 +9,8 @@ export class EditorialProviderTimeout extends Error {
 export const ORPHANED_TEXT_AFTER_MS = 7 * 60 * 1000;
 const MAX_REQUEST_MS = 85_000;
 const EDITORIAL_EFFORTS = ["high", "medium", "low"];
+const EFFORT_ORDER = [...EDITORIAL_EFFORTS, "none"];
+const LYRIC_REVIEW_PLAN = { efforts: ["low", "none"], maxOutputTokens: 6_000 };
 
 export function editorialRequestPlan(step, priorAttempt) {
   if (step !== "writing_draft") return undefined;
@@ -29,22 +31,20 @@ export function managedEditorialStep(step) {
 
 // Each worker makes at most one fresh Responses call. Completed replies are
 // stored in CBTeD's private database and can be replayed by the next worker.
-export function checkpointedEditorialRequest(saved, persist, send, timeoutMs = MAX_REQUEST_MS, {
-  efforts = EDITORIAL_EFFORTS,
-  maxOutputTokens,
-} = {}) {
+export function checkpointedEditorialRequest(saved, persist, send, timeoutMs = MAX_REQUEST_MS, draftPlan, lyricStage = false) {
   let submitted = false;
-  return async function request(body) {
+  return async function request(body, scoredReview = false) {
+    const { efforts = EDITORIAL_EFFORTS, maxOutputTokens } = lyricStage && scoredReview ? LYRIC_REVIEW_PLAN : draftPlan ?? {};
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(body)));
     const key = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
     const previous = saved[key];
     if (previous?.response) return { response: previous.response, effort: previous.effort };
     if (submitted) throw new EditorialCheckpointSaved();
-    const timeouts = previous?.timeouts ?? Number(previous?.timed_out === true);
-    const effort = efforts[timeouts];
+    const previousRank = EFFORT_ORDER.indexOf(previous?.effort);
+    const effort = efforts.find(level => EFFORT_ORDER.indexOf(level) > previousRank);
     if (!effort) throw new EditorialProviderTimeout();
     const available = typeof timeoutMs === "function" ? timeoutMs() : timeoutMs;
-    if (typeof timeoutMs === "function" && available < (timeouts || effort === "low" ? 70_000 : 35_000)) {
+    if (typeof timeoutMs === "function" && available < (previous || effort === "low" ? 70_000 : 35_000)) {
       throw new EditorialCheckpointSaved();
     }
     submitted = true;
@@ -56,8 +56,8 @@ export function checkpointedEditorialRequest(saved, persist, send, timeoutMs = M
       response = await send(request, signal);
     } catch (error) {
       if (!signal.aborted) throw error;
-      if (timeouts + 1 === efforts.length) throw new EditorialProviderTimeout();
-      await persist(key, { timeouts: timeouts + 1, effort });
+      if (effort === efforts.at(-1)) throw new EditorialProviderTimeout();
+      await persist(key, { timed_out: true, effort });
       throw new EditorialCheckpointSaved();
     }
     const reply = { id: response.id, status: response.status, output: response.output };

@@ -238,7 +238,7 @@ async function runText(checkpointRequest,prompt,imageData=null,isReview=false,re
   ? {type:"object",additionalProperties:false,properties:reviewFields,required:Object.keys(reviewFields)}
   : {type:"object",additionalProperties:false,properties:artifactFields,required:Object.keys(artifactFields)};
  const body={model,reasoning:{effort:EXPERT_REASONING_EFFORT},store:false,text:{format:{type:"json_schema",name:"stage_result",strict:true,schema}},input:[{role:"user",content:[{type:"input_text",text:prompt},...imageDataUrls.map(image_url=>({type:"input_image",image_url,detail:"high"}))]}],max_output_tokens:24000};
- const {response:result,effort}=checkpointRequest ? await checkpointRequest(body)
+ const {response:result,effort}=checkpointRequest ? await checkpointRequest(body,scoredReview)
    : {response:await requestModel(body,AbortSignal.timeout(90000)),effort:EXPERT_REASONING_EFFORT};
  const provenance={provider:"openai-responses",model,response_id:result.id,reasoning_effort:effort};
  if(result.status!=="completed")throw Error("Text provider did not complete");
@@ -588,7 +588,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
    const modelText=runText.bind(null,checkpoint ? checkpointedEditorialRequest(saved.replies,async(key,value)=>{
      const persisted=await checkpoint("save",key,value);
      if(!persisted.accepted)throw Error("The exact editorial reply could not be checkpointed.");
-   },requestModel,()=>editorialModelTimeRemaining(WORKER_STARTED_AT),requestPlan) : null);
+   },requestModel,()=>editorialModelTimeRemaining(WORKER_STARTED_AT),requestPlan,lyricStage) : null);
    const candidateState=saved ? {...s,steps:s.steps.map(step=>step.step_key===chosen.key
      ? {...step,attempt_number:saved.first_attempt-1} : step)} : s;
    let result;
