@@ -13,6 +13,17 @@ function key(){
  if(plain)return plain;
  try{const keys=JSON.parse(Deno.env.get("SUPABASE_PUBLISHABLE_KEYS")||"{}");return Deno.env.get(keys.default)||keys.default||"";}catch{return "";}
 }
+function workerKey(){
+ try {
+   const keys=JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS")||"{}");
+   const value=keys.default ?? (Object.keys(keys).length===1 ? Object.values(keys)[0] : null);
+   if(typeof value==="string"){
+     const resolved=value.startsWith("sb_secret_") ? value : Deno.env.get(value);
+     if(resolved?.startsWith("sb_secret_"))return resolved;
+   }
+ } catch { /* The managed legacy key is available on older deployments. */ }
+ return Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")||null;
+}
 const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{"content-type":"application/json","cache-control":"no-store","access-control-allow-origin":"*","access-control-allow-headers":"authorization,apikey,content-type","access-control-allow-methods":"POST,GET,OPTIONS"}});
 const requiredUUID=(value,label)=>{if(typeof value!=="string"||!UUID.test(value))throw Error("Invalid "+label);return value;};
 async function requestJSON(url,headers={},method="GET",body=undefined,signal=undefined){
@@ -32,7 +43,14 @@ async function identity(request){
  const result=await requestJSON(ROOT+"/auth/v1/user",{apikey:key(),Authorization:"Bearer "+match[1]});
  return {token:match[1],id:requiredUUID(result.id,"account")};
 }
-const dbHeaders=(token,write=false)=>({apikey:key(),Authorization:"Bearer "+token,"content-type":"application/json",...(write?{Prefer:"return=representation"}:{})});
+const dbHeaders=(token,write=false)=>{
+ const secret=token.startsWith("sb_secret_");
+ return {
+   apikey:secret || token===workerKey() ? token : key(),
+   ...(secret?{}:{Authorization:"Bearer "+token}),
+   "content-type":"application/json",...(write?{Prefer:"return=representation"}:{})
+ };
+};
 async function rest(token,table,query={}){
  const permitted=["projects","sources","source_versions","approvals","project_rules","production_runs","production_steps","production_approvals","production_step_attempts","assets","handoffs"];
  if(!permitted.includes(table))throw Error("Invalid table");
@@ -558,7 +576,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
  }
  await mutate("cbted_claim_production_step",{p_run:s.run.id,p_step:chosen.key,expected_attempt:actual.attempt_number});
  if(chosen.kind==="text")onClaim?.(chosen.key);
- const service=automatic && managedEditorialStep(chosen) ? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") : null;
+ const service=automatic && managedEditorialStep(chosen) ? workerKey() : null;
  const checkpoint=service ? (action,key,value)=>editorialCheckpoint(service,user,s.run.id,chosen.key,actual.attempt_number+1,action,key,value) : null;
  let finishing=false;
  try{
@@ -707,7 +725,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
 async function delegatedNext(body){
  const runId=requiredUUID(body.run_id,"run");
  if(typeof body.credential!=="string" || !/^[a-f0-9]{64}$/.test(body.credential))throw Error("Invalid run delegation");
- const service=Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+ const service=workerKey();
  if(!service)throw Error("Delegation service is unavailable");
  const operation=(args)=>requestJSON(ROOT+"/rest/v1/rpc/cbted_delegated_stage",dbHeaders(service),"POST",{p_run:runId,p_secret:body.credential,...args});
  const scope=await operation({p_action:"scope"});
@@ -728,7 +746,7 @@ async function delegatedNext(body){
 }
 
 async function observeWorkingText(snapshot,owner,working,automatic){
- const service=automatic && managedEditorialStep(working) ? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") : null;
+ const service=automatic && managedEditorialStep(working) ? workerKey() : null;
  if(service && Date.now()-Date.parse(working.started_at)>=ORPHANED_TEXT_AFTER_MS){
    const recovery=await editorialCheckpoint(service,owner,snapshot.run.id,working.step_key,working.attempt_number,"recover");
    if(recovery.accepted)return {run_id:snapshot.run.id,executed:false,step:working.step_key,text_checkpoint_saved:recovery.recovered};
