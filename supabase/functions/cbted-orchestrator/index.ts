@@ -5,6 +5,7 @@ import {inspectAudio,readReviewAudio} from "../_shared/audio-review.mjs";
 import {isLyricDraft,lyricStageDirection,lyricCheckSchema,lyricReviewResult} from "../_shared/lyric-review.mjs";
 import {requireWritingArtifact,resolveWritingSource} from "../_shared/writing-handoff.mjs";
 import {creativeCandidate,editorialDraftRules,editorialRead,REWRITE_LIMIT,reviewEditorialSection,reviewerPrompt,reviewStageArtifact,reviewWritingCandidate,revisionInput,scoreRewrites} from "../_shared/creative-review.mjs";
+import {checkpointedEditorialRequest,EditorialCheckpointSaved,managedEditorialStep,ORPHANED_TEXT_AFTER_MS} from "../_shared/editorial-execution.mjs";
 const ROOT=(Deno.env.get("SUPABASE_URL")||"").replace(/\/$/,"");
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function key(){
@@ -42,6 +43,17 @@ async function rpc(token,name,params){
  const permitted=["cbted_prepare_production","cbted_prepare_studio_production","cbted_decide_production_step","cbted_claim_production_step","cbted_finish_production_step","cbted_retry_production_step","cbted_repair_invalid_visual_prompt","cbted_set_studio_automation","cbted_claim_automatic_text","cbted_handoff_reviewed_writing_to_suno","cbted_skip_studio_ideas"];
  if(!permitted.includes(name))throw Error("Invalid RPC");
  return requestJSON(ROOT+"/rest/v1/rpc/"+name,dbHeaders(token,true),"POST",params);
+}
+function editorialCheckpoint(service, owner, run, step, attempt, action, key=null, value=null){
+ return requestJSON(ROOT+"/rest/v1/rpc/cbted_automatic_text_checkpoint",dbHeaders(service,true),"POST",{
+   p_run:run,p_owner:owner,p_step:step,p_attempt:attempt,p_action:action,p_key:key,p_value:value,
+ },AbortSignal.timeout(8000));
+}
+function requestModel(body,signal){
+ const secret=Deno.env.get("OPENAI_API_KEY");
+ if(!secret)throw Error("Text provider is not configured");
+ return requestJSON("https://api.openai.com/v1/responses",
+   {Authorization:"Bearer "+secret,"content-type":"application/json"},"POST",body,signal);
 }
 async function requireProject(token,id){
  requiredUUID(id,"project");
@@ -187,10 +199,9 @@ async function loadOwnedReferenceImages(token,referenceIds){
 const EXPERT_TEXT_MODEL = "gpt-5.4";
 const EXPERT_REASONING_EFFORT = "xhigh";
 class InvalidSunoDirection extends Error {}
-async function runText(prompt,imageData=null,isReview=false,revision=false,scoreVersions=null,songSections=null,includeVisualDraft=false){
+async function runText(checkpointRequest,prompt,imageData=null,isReview=false,revision=false,scoreVersions=null,songSections=null,includeVisualDraft=false){
  const imageDataUrls=Array.isArray(imageData)?imageData:(imageData?[imageData]:[]);
- const secret=Deno.env.get("OPENAI_API_KEY"),model=EXPERT_TEXT_MODEL;
- if(!secret)throw Error("Text provider is not configured");
+ const model=EXPERT_TEXT_MODEL;
  const scoredReview=isReview==="editorial" || isReview==="editorial-lyrics";
  const lyricReview=isReview==="lyrics" || isReview==="editorial-lyrics";
  const reviewFields={verdict:{type:"string",enum:["PASS","REPAIR","BLOCKED"]},findings:{type:"string"},
@@ -207,10 +218,10 @@ async function runText(prompt,imageData=null,isReview=false,revision=false,score
  },required:["entries"]} : isReview
   ? {type:"object",additionalProperties:false,properties:reviewFields,required:Object.keys(reviewFields)}
   : {type:"object",additionalProperties:false,properties:artifactFields,required:Object.keys(artifactFields)};
- const result=await requestJSON("https://api.openai.com/v1/responses",
- {Authorization:"Bearer "+secret,"content-type":"application/json"},"POST",
- {model,reasoning:{effort:EXPERT_REASONING_EFFORT},store:false,text:{format:{type:"json_schema",name:"stage_result",strict:true,schema}},input:[{role:"user",content:[{type:"input_text",text:prompt},...imageDataUrls.map(image_url=>({type:"input_image",image_url,detail:"high"}))]}],max_output_tokens:24000},
- scoreVersions?AbortSignal.timeout(90000):undefined);
+ const body={model,reasoning:{effort:EXPERT_REASONING_EFFORT},store:false,text:{format:{type:"json_schema",name:"stage_result",strict:true,schema}},input:[{role:"user",content:[{type:"input_text",text:prompt},...imageDataUrls.map(image_url=>({type:"input_image",image_url,detail:"high"}))]}],max_output_tokens:24000};
+ const {response:result,effort}=checkpointRequest ? await checkpointRequest(body)
+   : {response:await requestModel(body,AbortSignal.timeout(90000)),effort:EXPERT_REASONING_EFFORT};
+ const provenance={provider:"openai-responses",model,response_id:result.id,reasoning_effort:effort};
  if(result.status!=="completed")throw Error("Text provider did not complete");
  const text=result.output?.flatMap(x=>x.content||[]).filter(x=>x.type==="output_text").map(x=>x.text).join("\n")||"";
  if(!text.trim())throw Error("Text provider returned no content");
@@ -228,21 +239,21 @@ async function runText(prompt,imageData=null,isReview=false,revision=false,score
    if(used.size!==sections.length)throw new InvalidSunoDirection("Music direction must cover every lyric section");
    const lyrics=sections.join("\n\n");
    if(lyrics.length>5000)throw new InvalidSunoDirection("Arranged lyrics exceed the Suno lyrics limit");
-   return {text:"SUNO LYRICS\n"+lyrics+"\n\nSUNO STYLE\n"+stage.style.trim(),provider:"openai-responses",model,response_id:result.id};
+   return {text:"SUNO LYRICS\n"+lyrics+"\n\nSUNO STYLE\n"+stage.style.trim(),...provenance};
  }
  if(scoreVersions)return {entries:stage.entries,model,response_id:result.id};
  if(isReview){
   const reviewVerdicts=scoredReview?["PASS","REPAIR","BLOCKED"]:["PASS","REPAIR"];
   if(!stage.findings?.trim()||!reviewVerdicts.includes(stage.verdict))throw Error("Review lacks required input: "+String(stage.findings||"").slice(0,230));
   const review=lyricReview&&stage.verdict!=="BLOCKED"?lyricReviewResult(stage):stage;
-  return {text:"VERDICT: "+review.verdict+"\n"+review.findings,provider:"openai-responses",model,response_id:result.id,lyric_checks:review.checks,
+  return {text:"VERDICT: "+review.verdict+"\n"+review.findings,...provenance,lyric_checks:review.checks,
     ...(scoredReview?{score:stage.score}:{})};
  }
  if(stage.status!=="complete" || !stage.artifact?.trim() )throw Error("Stage did not produce a deliverable: "+String(stage.reason||"empty artifact").slice(0,230));
- return {text:stage.artifact,provider:"openai-responses",model,response_id:result.id,
+ return {text:stage.artifact,...provenance,
   ...(includeVisualDraft?{visual_draft:stage.visual_draft}:{})};
 }
-async function writeSunoDirection(prompt,manuscript){
+async function writeSunoDirection(prompt,manuscript,modelText){
  const sections=manuscript.trim().replace(/\r\n?/g,"\n").split(/\n[ \t]*\n+/);
  const cueLimit=Math.min(150,Math.floor((5000-sections.join("\n\n").length-3*sections.length)/sections.length));
  if(cueLimit<25)throw Error("The locked lyrics leave too little space for a separate music cue per section");
@@ -252,10 +263,10 @@ async function writeSunoDirection(prompt,manuscript){
    " characters. Describe arrangement, vocal performance or progression. Directions must not contain square brackets or sung lyrics. "+
    "The server adds brackets and inserts them without changing the original words. Return one cue for each section (0 through "+
    (sections.length-1)+") and the separate style. Sections: "+JSON.stringify(sections);
- try{return await runText(request,null,false,false,null,sections);}
+ try{return await modelText(request,null,false,false,null,sections);}
  catch(error){
    if(!(error instanceof InvalidSunoDirection))throw error;
-   return runText(request+"\nCorrect the previous response: "+error.message+
+   return modelText(request+"\nCorrect the previous response: "+error.message+
      ". Produce a compact global style and exactly "+sections.length+" valid, numbered arrangement cues.",null,false,false,null,sections);
  }
 }
@@ -547,8 +558,18 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
  }
  await mutate("cbted_claim_production_step",{p_run:s.run.id,p_step:chosen.key,expected_attempt:actual.attempt_number});
  if(chosen.kind==="text")onClaim?.(chosen.key);
+ const service=automatic && managedEditorialStep(chosen) ? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") : null;
+ const checkpoint=service ? (action,key,value)=>editorialCheckpoint(service,user,s.run.id,chosen.key,actual.attempt_number+1,action,key,value) : null;
  let finishing=false;
  try{
+   const saved=checkpoint ? await checkpoint("start") : null;
+   if(checkpoint && !saved?.accepted)throw Error("The exact editorial checkpoint could not be opened.");
+   const modelText=runText.bind(null,checkpoint ? checkpointedEditorialRequest(saved.replies,async(key,value)=>{
+     const persisted=await checkpoint("save",key,value);
+     if(!persisted.accepted)throw Error("The exact editorial reply could not be checkpointed.");
+   },requestModel) : null);
+   const candidateState=saved ? {...s,steps:s.steps.map(step=>step.step_key===chosen.key
+     ? {...step,attempt_number:saved.first_attempt-1} : step)} : s;
    let result;
    const fullWritingReview=chosen.key==="writing_review" && hasFullEditorialRun;
    const stoppedAttempt=s.attempts.find(row=>row.step_key===chosen.key && row.attempt_number===actual.attempt_number);
@@ -567,17 +588,17 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
      const upstream=editorial.role==="editor"?other.find(row=>row.step_key===previousKey)?.evidence?.editorial_consensus:null;
      result=await reviewEditorialSection({
        section:editorial.section,through:editorial.role,previous:stopped?.editorial_consensus??upstream,prompt,
-       candidate:creativeCandidate(chosen.key,s,{},workingDraft,concept),
+       candidate:creativeCandidate(chosen.key,candidateState,{},workingDraft,concept),
        artifact:isIdeas?concept:workingDraft.output_text,
-       review:reviewPrompt=>runText(reviewPrompt,imageData,lyricStage ? "editorial-lyrics" : "editorial",Boolean(actual.evidence?.creative_revision)),
+       review:reviewPrompt=>modelText(reviewPrompt,imageData,lyricStage ? "editorial-lyrics" : "editorial",Boolean(actual.evidence?.creative_revision)),
      });
    }else if(fullWritingReview){
      const manuscript=workingDraft?.output_text;
      requireWritingArtifact("writing_proofread",manuscript);
      const isRevision=s.attempts.some(row=>row.step_key==="writing_review" && row.output_text?.startsWith("VERDICT: REPAIR"));
      result=await reviewWritingCandidate({
-       prompt,artifact:manuscript,candidate:creativeCandidate(chosen.key,s,{},workingDraft,concept),previous:stopped?.editorial_consensus,
-       review:reviewPrompt=>runText(reviewPrompt,imageData,lyricStage ? "editorial-lyrics" : "editorial",isRevision),
+       prompt,artifact:manuscript,candidate:creativeCandidate(chosen.key,candidateState,{},workingDraft,concept),previous:stopped?.editorial_consensus,
+       review:reviewPrompt=>modelText(reviewPrompt,imageData,lyricStage ? "editorial-lyrics" : "editorial",isRevision),
      });
    }else if(confirmedWriting && !approvedReplacement){
      result={text:workingDraft.output_text,provider:"verified-writing-handoff",model:null};
@@ -586,7 +607,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
    }else if(chosen.key==="audio_direction" && ["idea_to_publish_audio","song_video","song_video_publish"].includes(s.run.workflow)){
      const manuscript=reviewedSongManuscript(s);
      requireWritingArtifact("reviewed manuscript",manuscript);
-     result=await writeSunoDirection(prompt,manuscript);
+     result=await writeSunoDirection(prompt,manuscript,modelText);
    }else if(chosen.key==="audio_select_tool" && reviewedSongManuscript(s)){
      const direction=s.steps.find(item=>item.step_key==="audio_direction" && item.status==="passed");
      if(!direction?.output_text?.startsWith("SUNO LYRICS\n") || !direction.output_text.includes("\n\nSUNO STYLE\n")){
@@ -600,14 +621,14 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
      result={text:"Selected configured private image tool: "+visualToolInventory.provider+" / "+visualToolInventory.model+". This records tool selection only. Generation remains deferred to visual_generate_1 and still requires its separate approval; no image was generated and no credits were spent.",provider:"backend-config",model:visualToolInventory.model};
    }else if(savedVisual){
      result={text:savedCandidate.artifact,provider:stopped.provider,model:stopped.model,response_id:stopped.response_id};
-   }else result=chosen.kind==="text"?await runText(prompt,imageData,isReview,Boolean(actual.evidence?.creative_revision) || ["writing_synthesizer","writing_reviewer","writing_proofreader"].includes(chosen.agent) && s.attempts.some(x=>x.step_key==="writing_review" && x.output_text?.startsWith("VERDICT: REPAIR")),null,null,Boolean(visualDraftRules)):await runImage(
+   }else result=chosen.kind==="text"?await modelText(prompt,imageData,isReview,Boolean(actual.evidence?.creative_revision) || ["writing_synthesizer","writing_reviewer","writing_proofreader"].includes(chosen.agent) && s.attempts.some(x=>x.step_key==="writing_review" && x.output_text?.startsWith("VERDICT: REPAIR")),null,null,Boolean(visualDraftRules)):await runImage(
     other.find(x=>x.step_key==="visual_prompt_"+chosen.key.split("_").pop())?.output_text||prompt,user,s.run.project_id,token,rules,soundtrack?.reference_ids||[]);
    if(writingSource)requireWritingArtifact(chosen.key,result.text);
    if(chosen.kind==="text" && !result.rejected) {
       result=await reviewStageArtifact({
-        step:chosen.key,prompt,result,images:imageData,candidate:savedVisual?savedCandidate:creativeCandidate(chosen.key,s,result,workingDraft,concept),
+        step:chosen.key,prompt,result,images:imageData,candidate:savedVisual?savedCandidate:creativeCandidate(chosen.key,candidateState,result,workingDraft,concept),
         previous:stopped?.editorial_consensus,
-        review:(reviewPrompt,images)=>runText(reviewPrompt,images,"editorial",Boolean(actual.evidence?.creative_revision)),
+        review:(reviewPrompt,images)=>modelText(reviewPrompt,images,"editorial",Boolean(actual.evidence?.creative_revision)),
       });
     }
    if(chosen.agent==="visual_prompt_writer"){
@@ -618,13 +639,13 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
    let reviewFailed=Boolean(!selectedScorecard && (result.rejected || (isReview&&!reviewPassed(result.text))));
    const reviewFindings=result.findings || (isReview && !selectedScorecard ? result.text : null);
    const candidate=actual.evidence?.creative_candidate || (savedVisual?savedCandidate:null) ||
-     (reviewFailed ? creativeCandidate(chosen.key,s,result,workingDraft,concept) : null);
+     (reviewFailed ? creativeCandidate(chosen.key,candidateState,result,workingDraft,concept) : null);
    let scorecard=selectedScorecard;
    if(reviewFailed && candidate?.number===REWRITE_LIMIT && /^VERDICT: REPAIR\b/i.test(reviewFindings)){
      scorecard=await scoreRewrites({
        candidate,attempts:s.attempts,
        previous:actual.evidence?.creative_scorecard,
-       score:(role,versions,method,previousScores)=>runText(
+       score:(role,versions,method,previousScores)=>modelText(
          (method==="absolute" ? "Independently grade these ten rewrites as the "+role+". Use integer scores out of ten." :
            method==="ranked" ? "As the "+role+", rank only these tied rewrites against each other. Give the strongest version 10, the next 9, and continue one point lower per place. Assign each place once and cite specific comparative evidence." :
             "As the "+role+", reassess only these tied rewrites against one another. Score each out of ten. Compare concrete differences side by side and revisit your previous scores where the evidence warrants it.")+
@@ -636,7 +657,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
    const reason=scorecard?.status==="incomplete"
      ? "The rewrite scorecard is incomplete. Resume scoring. Recorded scores are kept."
      : result.editorial_consensus?.verdict==="BLOCKED"
-       ? "The "+result.editorial_consensus.failedRole+" did not complete the assessment. Resume review when the prerequisite is available. The draft and completed assessments are kept."
+       ? result.reason || "The "+result.editorial_consensus.failedRole+" did not complete the assessment. Resume review when the prerequisite is available. The draft and completed assessments are kept."
        : null;
    const acceptedText=scorecard?.status==="selected"
      ? (chosen.key==="writing_review" ? "EDITORIAL SCORECARD: rewrite "+scorecard.winner.number+" selected by combined scores." : scorecard.winner.artifact)
@@ -646,7 +667,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
    const earlyVisualDraft=visualDraftRules?visualDraftEvidence(result.visual_draft,s.run.source_version_id):null;
    const evidence={
      provider:result.provider,model:result.model,response_id:result.response_id||null,lyric_checks:result.lyric_checks,
-     ...(result.provider==="openai-responses"&&result.model===EXPERT_TEXT_MODEL?{reasoning_effort:EXPERT_REASONING_EFFORT}:{}),
+     ...(result.reasoning_effort?{reasoning_effort:result.reasoning_effort}:{}),
      ...(earlyVisualDraft?{early_visual_draft:earlyVisualDraft}:{}),
      ...(result.reviewed_asset_id?{reviewed_asset_id:result.reviewed_asset_id}:{}),
      ...(result.reviews?{editorial_reviews:result.reviews}:{}),
@@ -673,6 +694,11 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
      ...(reason ? {reason} : receipt?.reason ? {reason:receipt.reason}:{}),
    };
  }catch(e){
+   if(e instanceof EditorialCheckpointSaved && checkpoint){
+     const receipt=await checkpoint("yield");
+     if(!receipt.accepted)throw Error("The exact automatic editorial continuation could not be scheduled.");
+     return {executed:false,step:chosen.key,text_checkpoint_saved:true};
+   }
    if(!finishing)await mutate("cbted_finish_production_step",{p_run:s.run.id,p_step:chosen.key,p_result:"failed",p_evidence:{...(actual.evidence?.creative_revision?{creative_revision:actual.evidence.creative_revision}:{}),reason:String(e.message||e).slice(0,300)}}).catch(()=>{});
    throw e;
  }
@@ -687,6 +713,8 @@ async function delegatedNext(body){
  const scope=await operation({p_action:"scope"});
  const snapshot=await state(service,runId);
  if(snapshot.run.project_id!==scope.project_id)throw Error("Run delegation scope changed");
+ const working=snapshot.steps.find(step=>step.status==="in_progress" && step.kind==="text");
+ if(working) return observeWorkingText(snapshot,scope.owner_id,working,true);
  let ticket=null;
  async function mutate(name,params){
   if(params.p_run!==runId)throw Error("Mismatched run");
@@ -696,7 +724,33 @@ async function delegatedNext(body){
   if(name==="cbted_retry_production_step"){await operation({p_action:"retry",p_step:step});return;}
   throw Error("Unsupported operation");
  }
- return executeOne(service,scope.owner_id,snapshot,mutate,true);
+ return settleTextSlice(onClaim=>executeOne(service,scope.owner_id,snapshot,mutate,true,onClaim));
+}
+
+async function observeWorkingText(snapshot,owner,working,automatic){
+ const service=automatic && managedEditorialStep(working) ? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") : null;
+ if(service && Date.now()-Date.parse(working.started_at)>=ORPHANED_TEXT_AFTER_MS){
+   const recovery=await editorialCheckpoint(service,owner,snapshot.run.id,working.step_key,working.attempt_number,"recover");
+   if(recovery.accepted)return {run_id:snapshot.run.id,executed:false,step:working.step_key,text_checkpoint_saved:recovery.recovered};
+ }
+ return {run_id:snapshot.run.id,executed:false,in_progress:true,step:working.step_key};
+}
+
+async function settleTextSlice(execute){
+ if(typeof globalThis.EdgeRuntime?.waitUntil!=="function")return execute(null);
+ // The short HTTP response acknowledges an actual database claim. The slice
+ // checkpoints its work so the next worker can take over when this one exits.
+ let observeClaim;
+ const claimed=new Promise(resolve=>{observeClaim=resolve;});
+ const settled=execute(observeClaim).then(value=>({value}),error=>({error}));
+ globalThis.EdgeRuntime.waitUntil(settled.then(()=>undefined));
+ let timer;
+ const timeout=new Promise(resolve=>{timer=setTimeout(resolve,8000);});
+ const early=await Promise.race([settled,Promise.all([claimed,timeout]).then(([step])=>({step}))]);
+ clearTimeout(timer);
+ if("step" in early)return {executed:false,in_progress:true,step:early.step};
+ if("error" in early)throw early.error;
+ return early.value;
 }
 Deno.serve(async(request)=>{
  if(request.method==="OPTIONS")return json({},204);
@@ -783,24 +837,10 @@ Deno.serve(async(request)=>{
     return json({run_id,...result});
    }
    const working=s.steps.find(step=>step.status==="in_progress" && step.kind==="text");
-   if(working)return json({run_id:s.run.id,executed:false,in_progress:true,step:working.step_key});
+   if(working)return json(await observeWorkingText(s,user.id,working,body.automatic===true));
    const pending=s.steps.find(step=>step.status==="pending");
-   if(pending?.kind==="text" && typeof globalThis.EdgeRuntime?.waitUntil==="function"){
-    // Only acknowledge background work after the exact step is durably claimed.
-    // Ideas, Writing and visual editorial reads can all outlive this request.
-    let observeClaim;
-    const claimed=new Promise(resolve=>{observeClaim=resolve;});
-    const execution=executeOne(user.token,user.id,s,null,body.automatic===true,observeClaim);
-    const settled=execution.then(value=>({value}),error=>({error}));
-    globalThis.EdgeRuntime.waitUntil(settled.then(()=>undefined));
-    let timer;
-    const timeout=new Promise(resolve=>{timer=setTimeout(resolve,8000);});
-    const early=await Promise.race([settled,Promise.all([claimed,timeout]).then(([step])=>({step}))]);
-    clearTimeout(timer);
-    if("step" in early)return json({run_id:s.run.id,executed:false,in_progress:true,step:early.step});
-    if("error" in early)throw early.error;
-    return json(early.value);
-   }
+   if(pending?.kind==="text")
+    return json({run_id:s.run.id,...await settleTextSlice(onClaim=>executeOne(user.token,user.id,s,null,body.automatic===true,onClaim))});
    return json(await executeOne(user.token,user.id,s,null,body.automatic===true));
   }
   if(path==="claim"){
