@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { addVideoTimelineTitle, readVideoTimeline, timelineProject } from "../supabase/functions/cbted-mcp/video-timeline.mjs";
@@ -6,7 +7,7 @@ import { isVideoEditorTool, runVideoEditorTool, videoEditorTools } from "../supa
 
 const root = "../supabase/functions/cbted-mcp/";
 const moduleText=readFileSync(new URL(root+"index.ts",import.meta.url),"utf8");
-const docs=Array.from({length:9},(_,i)=>{
+const docs=Array.from({length:11},(_,i)=>{
  const text=readFileSync(new URL(root+"rule-"+(i+1)+".ts",import.meta.url),"utf8");
  return JSON.parse(text.replace(/^export const document = /,"").trim().replace(/;$/,""));
 });
@@ -104,7 +105,7 @@ const rpc=async(method,params={},auth=false)=>{
 };
 const health=await (await handler(new Request(base))).json();
 assert.equal(health.status,"online");
-assert.equal(health.rule_documents,9);
+assert.equal(health.rule_documents,11);
 const meta=await(await handler(new Request(base+"/.well-known/oauth-protected-resource"))).json();
 assert.equal(meta.resource,base);
 assert.equal(meta.authorization_servers[0],"https://"+projectRef+".supabase.co/auth/v1");
@@ -145,6 +146,18 @@ for (const phase of ["Critique.", "Recommendations.", "Rewrite.", "critic and ed
 }
 assert.match(editorialGate, /After ten completed rewrites/);
 assert.match(editorialGate, /tied leaders until one leads/);
+const audioRules=await rpc("tools/call",{name:"cbted_get_rulebook",arguments:{studio:"audio"}});
+assert.equal(audioRules.result.isError,false);
+const audioDocuments=JSON.parse(audioRules.result.content[0].text).documents;
+assert.deepEqual(audioDocuments.map(document=>document.path),[
+  "core/CBTeD_Workflow.md","audio/Logic_Pro_Production.md","audio/Recording_Mixing_Reference.md"
+]);
+for (const document of audioDocuments.slice(1)) {
+  const raw=readFileSync(new URL("../"+document.path, import.meta.url));
+  assert.equal(document.content,raw.toString("utf8"));
+  assert.equal(document.sha,createHash("sha1").update("blob "+raw.length+"\0").update(raw).digest("hex"));
+}
+assert.match(audioDocuments[1].content,/Post Pan send/);
 assert.equal(networkCalls,0,"Reading public bundled rules must not access private APIs");
 const blocked=await rpc("tools/call",{name:"cbted_list_projects",arguments:{}});
 assert.equal(blocked.result.isError,true);

@@ -78,3 +78,5 @@ After CI passes, merge the orchestration feature branch and verify the new GitHu
 Unattended spending defaults to zero. Refine the creative brief and reuse suitable existing assets before requesting a paid generation. For video, review the actual image, character continuity, framing, timing and final motion prompt. Choose the lowest-cost settings that meet the brief.
 
 Show the owner the final inputs, provider, model, duration or size, output count and exact credit cost. An unknown cost or an unresolved creative issue pauses the handoff. Approval covers one specific job and one attempt. A retry, variant, upscale, changed input, provider switch or top-up requires fresh approval. Reconcile uncertain provider submissions before considering another attempt. Paid connectivity checks require explicit approval.
+
+See [Studio toolkits](docs/STUDIO_TOOLKITS.md) for the rules and tools used by Ideas, Writing, Audio, Photography and Video.

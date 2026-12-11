@@ -7,4 +7,6 @@ import {document as d6} from "./rule-6.ts";
 import {document as d7} from "./rule-7.ts";
 import {document as d8} from "./rule-8.ts";
 import {document as d9} from "./rule-9.ts";
-export const RULEBOOK = Object.fromEntries([d1,d2,d3,d4,d5,d6,d7,d8,d9].map(x=>[x.path,{sha:x.sha,content:x.content}]));
+import {document as d10} from "./rule-10.ts";
+import {document as d11} from "./rule-11.ts";
+export const RULEBOOK = Object.fromEntries([d1,d2,d3,d4,d5,d6,d7,d8,d9,d10,d11].map(x=>[x.path,{sha:x.sha,content:x.content}]));
