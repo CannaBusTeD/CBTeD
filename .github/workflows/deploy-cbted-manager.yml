@@ -20,8 +20,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    environment: github-pages
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Check out the repository
@@ -52,6 +51,13 @@ jobs:
         uses: actions/upload-pages-artifact@v4
         with:
           path: app
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy the project manager
         id: deployment
         uses: actions/deploy-pages@v4
