@@ -66,6 +66,12 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
       case "/rest/v1/sources":
       case "/rest/v1/production_approvals": return Response.json([]);
       case "/rest/v1/production_step_attempts": return Response.json(attempts);
+      case "/rest/v1/rpc/cbted_skip_studio_ideas": {
+        const expected = { p_run: runId, p_project: project, p_step: "idea_develop", p_expected_attempt: 0 };
+        assert.deepEqual(JSON.parse(options.body), expected);
+        mutations.push(expected);
+        return Response.json({ section: "ideas", next_step: "writing_draft", source_version_id: versionId });
+      }
       case "/rest/v1/rpc/cbted_claim_production_step":
       case "/rest/v1/rpc/cbted_claim_automatic_text": {
         const body = JSON.parse(options.body);
@@ -147,6 +153,17 @@ test("a slow Ideas writer is acknowledged only after its claim and finishes once
   assert.equal(steps[0].status, "passed");
   assert.equal(mutations.length, 2);
   assert.equal(prompts.length, 1);
+});
+
+test("an explicit Ideas skip reaches the owner-scoped database with its exact attempt and calls no model", async t => {
+  const { call, prompts, mutations } = await harness(t, { workflow: "idea_to_publish" });
+  assert.notEqual((await call("skip-ideas", { project_id: project, step_key: "idea_develop" })).status, 200);
+  assert.equal(mutations.length, 0);
+  const response = await call("skip-ideas", { project_id: project, step_key: "idea_develop", attempt_number: 0 });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.receipt.source_version_id, versionId);
+  assert.equal(prompts.length, 0);
+  assert.equal(mutations.length, 1);
 });
 
 test("an ideas-only version commissions a new draft and the critic receives its exact saved text", async t => {
