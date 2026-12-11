@@ -39,7 +39,7 @@ async function rest(token,table,query={}){
  return requestJSON(ROOT+"/rest/v1/"+table+"?"+qs,dbHeaders(token));
 }
 async function rpc(token,name,params){
- const permitted=["cbted_prepare_production","cbted_prepare_studio_production","cbted_decide_production_step","cbted_claim_production_step","cbted_finish_production_step","cbted_retry_production_step","cbted_repair_invalid_visual_prompt","cbted_set_studio_automation","cbted_claim_automatic_text","cbted_handoff_reviewed_writing_to_suno"];
+ const permitted=["cbted_prepare_production","cbted_prepare_studio_production","cbted_decide_production_step","cbted_claim_production_step","cbted_finish_production_step","cbted_retry_production_step","cbted_repair_invalid_visual_prompt","cbted_set_studio_automation","cbted_claim_automatic_text","cbted_handoff_reviewed_writing_to_suno","cbted_skip_studio_ideas"];
  if(!permitted.includes(name))throw Error("Invalid RPC");
  return requestJSON(ROOT+"/rest/v1/rpc/"+name,dbHeaders(token,true),"POST",params);
 }
@@ -760,6 +760,15 @@ Deno.serve(async(request)=>{
      p_run:requiredUUID(body.run_id,"run"),p_mode:body.mode,p_sections:body.sections,p_initialize:body.initialize===true,
    });
    return json({automation:prefs});
+  }
+  if(path==="skip-ideas"){
+   if(!["idea_develop","idea_critique","idea_refine"].includes(body.step_key) ||
+     !Number.isSafeInteger(body.attempt_number) || body.attempt_number<0)throw Error("An exact Idea Development attempt is required");
+   const receipt=await rpc(user.token,"cbted_skip_studio_ideas",{
+    p_run:requiredUUID(body.run_id,"run"),p_project:requiredUUID(body.project_id,"project"),
+    p_step:body.step_key,p_expected_attempt:body.attempt_number,
+   });
+   return json({receipt});
   }
   if(path==="execute-next"){
    const s=await state(user.token,body.run_id);
