@@ -28,7 +28,7 @@ const env = new Map([
 const rules = ["core/CBTeD_Workflow.md", "writing/Writing_Studio.md", "writing/Lyric_Master.md"]
   .map(path => ({ path, sha: "fixture", content: "Synthetic rule document for a transport test." }));
 
-async function harness(t, { workflow = "writing", content = null, kind = "idea", outputs = [], checkpointed = false } = {}) {
+async function harness(t, { workflow = "writing", content = null, kind = "idea", outputs = [], checkpointed = false, modernKey = false } = {}) {
   const run = {
     id: runId, project_id: project, source_version_id: versionId, workflow,
     intent: "execute", instructions: "NEW SONG / write from the saved ideas", status: "active",
@@ -45,7 +45,11 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
   const checkpoints = new Map();
   if(checkpointed){
     env.set("SUPABASE_SERVICE_ROLE_KEY","fixture-service-only");
-    t.after(()=>env.delete("SUPABASE_SERVICE_ROLE_KEY"));
+    if(modernKey)env.set("SUPABASE_SECRET_KEYS",JSON.stringify({default:"sb_secret_fixture_only"}));
+    t.after(()=>{
+      env.delete("SUPABASE_SERVICE_ROLE_KEY");
+      env.delete("SUPABASE_SECRET_KEYS");
+    });
   }
   t.mock.method(globalThis, "fetch", async (input, options) => {
     const url = new URL(input);
@@ -73,7 +77,8 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
       case "/rest/v1/production_approvals": return Response.json([]);
       case "/rest/v1/production_step_attempts": return Response.json(attempts);
       case "/rest/v1/rpc/cbted_automatic_text_checkpoint": {
-        assert.equal(options.headers.Authorization, "Bearer fixture-service-only");
+        assert.equal(options.headers.apikey,modernKey ? "sb_secret_fixture_only" : "fixture-service-only");
+        assert.equal(options.headers.Authorization,modernKey ? undefined : "Bearer fixture-service-only");
         const body = JSON.parse(options.body);
         const step = steps.find(row => row.step_key === body.p_step);
         assert.equal(body.p_owner, owner);
@@ -219,7 +224,7 @@ test("automatic Ideas resumes its critic from the saved writer assessment with o
 });
 
 test("an old interrupted Ideas claim resumes the same row with no provider dispatch in the recovery request",async t=>{
-  const {call,steps,prompts}=await harness(t,{workflow:"idea_to_publish_audio",checkpointed:true});
+  const {call,steps,prompts}=await harness(t,{workflow:"idea_to_publish_audio",checkpointed:true,modernKey:true});
   Object.assign(steps[0],{status:"in_progress",attempt_number:1,started_at:"2026-01-01T00:00:00Z"});
   const recovered=await call("execute-next",{automatic:true});
   assert.equal(recovered.body.text_checkpoint_saved,true);
