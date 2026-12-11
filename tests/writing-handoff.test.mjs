@@ -272,6 +272,30 @@ test("an automatic writing draft resumes with lighter effort after a recorded pr
   assert.ok(prompts[0].includes(ideas));
 });
 
+test("automatic scored lyric reviews use the shorter request while whole-stage scoring keeps the standard plan", async () => {
+  const receipts = {};
+  const seen = [];
+  const body = {model:"fixture",store:false,input:"exact manuscript and review rules",max_output_tokens:24_000};
+  const persist = async (key,value) => { receipts[key]=value; };
+  const send = async (request,signal) => {
+    seen.push(request);
+    if (request.reasoning.effort === "low") {
+      await new Promise(resolve=>setTimeout(resolve,12));
+      throw signal.reason;
+    }
+    return {id:"fixture",status:"completed",output:[]};
+  };
+  await assert.rejects(checkpointedEditorialRequest(receipts,persist,send,4,undefined,true)(body,true),EditorialCheckpointSaved);
+  const review = await checkpointedEditorialRequest(receipts,persist,send,4,undefined,true)(body,true);
+  const scorecardBody = {...body,input:"ten rewrite versions and their review records"};
+  const scorecard = await checkpointedEditorialRequest(receipts,persist,send,undefined,undefined,true)(scorecardBody,false);
+  assert.equal(review.effort,"none");
+  assert.equal(scorecard.effort,"high");
+  assert.deepEqual(seen.map(req=>[req.reasoning.effort,req.max_output_tokens,req.input,req.store]),[
+    ["low",6_000,body.input,false],["none",6_000,body.input,false],["high",24_000,scorecardBody.input,false],
+  ]);
+});
+
 test("a reused worker reserves time to checkpoint and yields without sending on an almost-expired worker", async () => {
   const booted = 2_000;
   assert.equal(editorialModelTimeRemaining(booted,booted+75_000),50_000);
