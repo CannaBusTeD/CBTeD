@@ -46,7 +46,7 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
     if (url.origin === "https://api.openai.com" && url.pathname === "/v1/responses") {
       prompts.push(JSON.parse(options.body).input[0].content[0].text);
       assert.ok(outputs.length, "Unexpected provider call");
-      return modelResponse(outputs.shift());
+      return modelResponse(await outputs.shift());
     }
     assert.equal(url.origin, "https://cbted.test", "No live service is allowed in this test");
     switch (url.pathname) {
@@ -119,6 +119,35 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
   }
   return { call, steps, prompts, mutations, attempts };
 }
+
+test("a slow Ideas writer is acknowledged only after its claim and finishes once", async t => {
+  const originalTimer = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) =>
+    originalTimer(callback, delay === 8000 ? 1 : delay, ...args));
+  const background = [];
+  const previousEdgeRuntime = globalThis.EdgeRuntime;
+  globalThis.EdgeRuntime = { waitUntil: promise => background.push(promise) };
+  t.after(() => { globalThis.EdgeRuntime = previousEdgeRuntime; });
+  let finishModel;
+  const { call, steps, mutations, prompts } = await harness(t, {
+    workflow: "idea_to_publish_audio",
+    outputs: [new Promise(resolve => { finishModel = resolve; })],
+  });
+  const accepted = await call("execute-next", { automatic: true });
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(accepted.body, {
+    run_id: runId, executed: false, in_progress: true, step: "idea_develop",
+  });
+  assert.equal(steps[0].status, "in_progress");
+  assert.deepEqual((await call("execute-next", { automatic: true })).body, accepted.body);
+  assert.equal(mutations.length, 1);
+  assert.equal(prompts.length, 1);
+  finishModel(ideas);
+  await Promise.all(background);
+  assert.equal(steps[0].status, "passed");
+  assert.equal(mutations.length, 2);
+  assert.equal(prompts.length, 1);
+});
 
 test("an ideas-only version commissions a new draft and the critic receives its exact saved text", async t => {
   const { call, steps, prompts } = await harness(t, { outputs: [lyric, successfulRead("The draft keeps the single, clear hook."), successfulRead(critique)] });
