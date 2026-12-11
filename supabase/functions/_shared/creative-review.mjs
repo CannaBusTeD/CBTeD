@@ -1,5 +1,5 @@
 import { editorialRules } from "./editorial-rules/index.mjs";
-import { EditorialCheckpointSaved, EditorialProviderTimeout } from "./editorial-execution.mjs";
+import { EditorialCheckpointSaved, EditorialProviderTimeout, EditorialWorkerError } from "./editorial-execution.mjs";
 
 const writingReviews = { writing_critique: "critic", writing_edit: "editor" };
 const ideaReviews = { idea_critique: "critic", idea_refine: "editor" };
@@ -190,7 +190,7 @@ export async function reviewEditorialSection({ section, prompt, artifact, candid
         receipt = await review(reviewerPrompt(prompt, "Act as the independent " + role + ". " + editorialRules[section][role], artifact, true));
       } catch (error) {
         if (error instanceof EditorialCheckpointSaved) throw error;
-        receipt = error instanceof EditorialProviderTimeout
+        receipt = error instanceof EditorialProviderTimeout || error instanceof EditorialWorkerError
           ? { text: "VERDICT: BLOCKED\n" + error.message, reason: error.message }
           : { text: "VERDICT: BLOCKED\nThe review provider did not return a completed assessment." };
       }

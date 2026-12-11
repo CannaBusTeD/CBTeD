@@ -24,6 +24,7 @@ jobs:
       - name: Verify deterministic gates and existing MCP auth
         run: |
           node --test tests/check-production.mjs tests/check-audio-review.mjs tests/writing-handoff.test.mjs tests/creative-review.test.mjs
+          node --test tests/editorial-worker.test.mjs
           node --test tests/check-task-router.mjs
           node --check app/socials.js
           node --test tests/check-social-connect.mjs

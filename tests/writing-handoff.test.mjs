@@ -28,10 +28,11 @@ const env = new Map([
 const rules = ["core/CBTeD_Workflow.md", "writing/Writing_Studio.md", "writing/Lyric_Master.md"]
   .map(path => ({ path, sha: "fixture", content: "Synthetic rule document for a transport test." }));
 
-async function harness(t, { workflow = "writing", content = null, kind = "idea", outputs = [], checkpointed = false, modernKey = false } = {}) {
+async function harness(t, { workflow = "writing", content = null, kind = "idea", outputs = [], checkpointed = false, modernKey = false, externalWorker = null } = {}) {
   const run = {
     id: runId, project_id: project, source_version_id: versionId, workflow,
     intent: "execute", instructions: "NEW SONG / write from the saved ideas", status: "active",
+    ...(externalWorker ? { studio_automation: { mode: "automatic", sections:["ideas", "writing"] } } : {}),
   };
   const steps = buildPlan({ workflow, intent: "execute" }).steps.map(step => ({
     project_id: project, run_id: runId, step_key: step.key,
@@ -76,6 +77,18 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
       case "/rest/v1/sources":
       case "/rest/v1/production_approvals": return Response.json([]);
       case "/rest/v1/production_step_attempts": return Response.json(attempts);
+      case "/rest/v1/rpc/cbted_external_text_job": {
+        const body=JSON.parse(options.body);
+        assert.equal(body.p_owner,owner);
+        assert.equal(body.p_run,runId);
+        if(!externalWorker) return Response.json({state:body.p_action==="offer"?"hosted":"clear"});
+        if(body.p_action==="waiting") return Response.json({state:externalWorker.ready?"ready":"waiting",online:true});
+        assert.equal(body.p_request.store,false);
+        assert.match(body.p_request_key,/^[a-f0-9]{64}$/);
+        externalWorker.requests.push(body.p_request);
+        return Response.json(externalWorker.ready
+          ? {state:"ready",result:{response:await modelResponse(ideas).json()}} : {state:"waiting"});
+      }
       case "/rest/v1/rpc/cbted_automatic_text_checkpoint": {
         assert.equal(options.headers.apikey,modernKey ? "sb_secret_fixture_only" : "fixture-service-only");
         assert.equal(options.headers.Authorization,modernKey ? undefined : "Bearer fixture-service-only");
@@ -192,6 +205,26 @@ test("a slow Ideas writer is acknowledged only after its claim and finishes once
   assert.equal(steps[0].status, "passed");
   assert.equal(mutations.length, 2);
   assert.equal(prompts.length, 1);
+});
+
+test("automatic Ideas waits for the same private worker request and commits its returned artifact", async t => {
+  const externalWorker={ready:false,requests:[]};
+  const {call,steps,prompts}=await harness(t,{workflow:"idea_to_publish_audio",checkpointed:true,modernKey:true,externalWorker});
+  const registered=await call("execute-next",{automatic:true});
+  assert.equal(registered.body.text_checkpoint_saved,true);
+  assert.equal(steps[0].status,"pending");
+  assert.equal(steps[0].attempt_number,1);
+  const waiting=await call("execute-next",{automatic:true});
+  assert.equal(waiting.body.text_worker_waiting,true);
+  assert.equal(steps[0].attempt_number,1);
+  assert.equal((await call("status")).body.steps[0].evidence.text_worker,"working");
+  externalWorker.ready=true;
+  assert.equal((await call("status")).body.steps[0].evidence.text_worker,"ready");
+  assert.equal((await call("execute-next",{automatic:true})).body.executed,true);
+  assert.equal(steps[0].status,"passed");
+  assert.equal(steps[0].output_text,ideas);
+  assert.deepEqual(externalWorker.requests,[externalWorker.requests[0],externalWorker.requests[0]]);
+  assert.deepEqual(prompts,[]);
 });
 
 test("an explicit Ideas skip reaches the owner-scoped database with its exact attempt and calls no model", async t => {
