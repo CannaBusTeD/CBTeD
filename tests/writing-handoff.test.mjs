@@ -233,7 +233,7 @@ test("an old interrupted Ideas claim resumes the same row with no provider dispa
   assert.equal(prompts.length,0);
 });
 
-test("a timed-out model checkpoint retries once with a changed workload and records only completed replies", async () => {
+test("timed-out model checkpoints reduce effort across attempts and reuse only completed replies", async () => {
   const receipts = {};
   const sent = [];
   const body={store:false,model:"fixture",input:"synthetic brief"};
@@ -245,15 +245,31 @@ test("a timed-out model checkpoint retries once with a changed workload and reco
     throw signal.reason;
   };
   await assert.rejects(checkpointedEditorialRequest(receipts,persist,timeOut,4)(body),EditorialCheckpointSaved);
-  await assert.rejects(checkpointedEditorialRequest(receipts,persist,timeOut,4)(body),EditorialProviderTimeout);
+  await assert.rejects(checkpointedEditorialRequest(receipts,persist,timeOut,4)(body),EditorialCheckpointSaved);
   assert.deepEqual(sent,["high","medium"]);
+  await assert.rejects(checkpointedEditorialRequest(receipts,persist,timeOut,4)(body),EditorialProviderTimeout);
+  assert.deepEqual(sent,["high","medium","low"]);
   const finished=await checkpointedEditorialRequest(receipts,persist,async request=>{
     assert.equal(request.store,false);
+    assert.equal(request.input,body.input);
     return {id:"fixture",status:"completed",output:[]};
   })(body);
-  assert.equal(finished.effort,"medium");
+  assert.equal(finished.effort,"low");
   const reused=await checkpointedEditorialRequest(receipts,persist,async()=>assert.fail("Reissued an already completed model call"))(body);
   assert.deepEqual(reused,finished);
+});
+
+test("an automatic writing draft resumes with lighter effort after a recorded provider timeout", async t => {
+  const { call, steps, attempts, prompts } = await harness(t, { outputs: [lyric], checkpointed: true, modernKey: true });
+  const draft=steps.find(step=>step.step_key==="writing_draft");
+  draft.attempt_number=2;
+  attempts.push({step_key:draft.step_key,attempt_number:2,status:"failed",evidence:{
+    reason:"The OpenAI text request timed out again while completing this stage.",
+  }});
+  assert.equal((await call("execute-next",{automatic:true})).body.step,"writing_draft");
+  assert.equal(draft.status,"passed");
+  assert.equal(draft.evidence.reasoning_effort,"low");
+  assert.ok(prompts[0].includes(ideas));
 });
 
 test("a reused worker reserves time to checkpoint and yields without sending on an almost-expired worker", async () => {

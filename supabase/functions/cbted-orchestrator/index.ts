@@ -5,7 +5,7 @@ import {inspectAudio,readReviewAudio} from "../_shared/audio-review.mjs";
 import {isLyricDraft,lyricStageDirection,lyricCheckSchema,lyricReviewResult} from "../_shared/lyric-review.mjs";
 import {requireWritingArtifact,resolveWritingSource} from "../_shared/writing-handoff.mjs";
 import {creativeCandidate,editorialDraftRules,editorialRead,REWRITE_LIMIT,reviewEditorialSection,reviewerPrompt,reviewStageArtifact,reviewWritingCandidate,revisionInput,scoreRewrites} from "../_shared/creative-review.mjs";
-import {checkpointedEditorialRequest,EditorialCheckpointSaved,editorialModelTimeRemaining,managedEditorialStep,ORPHANED_TEXT_AFTER_MS} from "../_shared/editorial-execution.mjs";
+import {checkpointedEditorialRequest,EditorialCheckpointSaved,EditorialProviderTimeout,editorialModelTimeRemaining,editorialRequestPlan,managedEditorialStep,ORPHANED_TEXT_AFTER_MS} from "../_shared/editorial-execution.mjs";
 const WORKER_STARTED_AT=Date.now();
 const ROOT=(Deno.env.get("SUPABASE_URL")||"").replace(/\/$/,"");
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -583,10 +583,12 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
  try{
    const saved=checkpoint ? await checkpoint("start") : null;
    if(checkpoint && !saved?.accepted)throw Error("The exact editorial checkpoint could not be opened.");
+   const priorAttemptNumber=saved ? saved.first_attempt-1 : actual.attempt_number;
+   const requestPlan=editorialRequestPlan(chosen.key,s.attempts.find(row=>row.step_key===chosen.key && row.attempt_number===priorAttemptNumber));
    const modelText=runText.bind(null,checkpoint ? checkpointedEditorialRequest(saved.replies,async(key,value)=>{
      const persisted=await checkpoint("save",key,value);
      if(!persisted.accepted)throw Error("The exact editorial reply could not be checkpointed.");
-   },requestModel,()=>editorialModelTimeRemaining(WORKER_STARTED_AT)) : null);
+   },requestModel,()=>editorialModelTimeRemaining(WORKER_STARTED_AT),requestPlan) : null);
    const candidateState=saved ? {...s,steps:s.steps.map(step=>step.step_key===chosen.key
      ? {...step,attempt_number:saved.first_attempt-1} : step)} : s;
    let result;
@@ -718,7 +720,11 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
      if(!receipt.accepted)throw Error("The exact automatic editorial continuation could not be scheduled.");
      return {executed:false,step:chosen.key,text_checkpoint_saved:true};
    }
-   if(!finishing)await mutate("cbted_finish_production_step",{p_run:s.run.id,p_step:chosen.key,p_result:"failed",p_evidence:{...(actual.evidence?.creative_revision?{creative_revision:actual.evidence.creative_revision}:{}),reason:String(e.message||e).slice(0,300)}}).catch(()=>{});
+   if(!finishing)await mutate("cbted_finish_production_step",{p_run:s.run.id,p_step:chosen.key,p_result:"failed",p_evidence:{
+     ...(actual.evidence?.creative_revision?{creative_revision:actual.evidence.creative_revision}:{}),
+     ...(e instanceof EditorialProviderTimeout?{error_code:"editorial_provider_timeout"}:{}),
+     reason:String(e.message||e).slice(0,300),
+   }}).catch(()=>{});
    throw e;
  }
 }
