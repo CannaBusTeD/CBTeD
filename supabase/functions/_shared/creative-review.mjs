@@ -1,4 +1,5 @@
 import { editorialRules } from "./editorial-rules/index.mjs";
+import { EditorialCheckpointSaved, EditorialProviderTimeout } from "./editorial-execution.mjs";
 
 const writingReviews = { writing_critique: "critic", writing_edit: "editor" };
 const ideaReviews = { idea_critique: "critic", idea_refine: "editor" };
@@ -109,19 +110,23 @@ function rankRound(versions, scores, method) {
 }
 
 async function ballots(versions, previous, score, method, lastRound) {
-  const entries = await Promise.all(roles.map(async role => {
+  const entries = [];
+  for (const role of roles) {
     try {
       const saved = previous?.[role];
-      if (validScores(saved?.entries, versions, method)) return [role, saved];
+      if (validScores(saved?.entries, versions, method)) {
+        entries.push([role, saved]);
+        continue;
+      }
       const priorEntries = lastRound?.[role]?.entries.filter(entry => versions.some(version => version.number === entry.rewrite));
       const receipt = await score(role, versions, method, priorEntries);
-      if (validScores(receipt?.entries, versions, method)) return [role, receipt];
-    } catch {
+      if (validScores(receipt?.entries, versions, method)) entries.push([role, receipt]);
+    } catch (error) {
+      if (error instanceof EditorialCheckpointSaved) throw error;
       // The other valid receipts are still persisted with the attempt.
     }
-    return null;
-  }));
-  return Object.fromEntries(entries.filter(Boolean));
+  }
+  return Object.fromEntries(entries);
 }
 
 function grade(versions, scores) {
@@ -183,8 +188,11 @@ export async function reviewEditorialSection({ section, prompt, artifact, candid
     if (verdictFor(receipt) !== "PASS") {
       try {
         receipt = await review(reviewerPrompt(prompt, "Act as the independent " + role + ". " + editorialRules[section][role], artifact, true));
-      } catch {
-        receipt = { text: "VERDICT: BLOCKED\nThe review provider did not return a completed assessment." };
+      } catch (error) {
+        if (error instanceof EditorialCheckpointSaved) throw error;
+        receipt = error instanceof EditorialProviderTimeout
+          ? { text: "VERDICT: BLOCKED\n" + error.message, reason: error.message }
+          : { text: "VERDICT: BLOCKED\nThe review provider did not return a completed assessment." };
       }
     }
     receipts[role] = receipt;

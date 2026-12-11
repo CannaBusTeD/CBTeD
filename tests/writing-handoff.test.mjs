@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { buildPlan } from "../supabase/functions/_shared/production.mjs";
+import { checkpointedEditorialRequest, EditorialCheckpointSaved, EditorialProviderTimeout } from "../supabase/functions/_shared/editorial-execution.mjs";
 
 const owner = "00000000-0000-4000-8000-000000000001";
 const project = "00000000-0000-4000-8000-000000000002";
@@ -27,7 +28,7 @@ const env = new Map([
 const rules = ["core/CBTeD_Workflow.md", "writing/Writing_Studio.md", "writing/Lyric_Master.md"]
   .map(path => ({ path, sha: "fixture", content: "Synthetic rule document for a transport test." }));
 
-async function harness(t, { workflow = "writing", content = null, kind = "idea", outputs = [] } = {}) {
+async function harness(t, { workflow = "writing", content = null, kind = "idea", outputs = [], checkpointed = false } = {}) {
   const run = {
     id: runId, project_id: project, source_version_id: versionId, workflow,
     intent: "execute", instructions: "NEW SONG / write from the saved ideas", status: "active",
@@ -41,6 +42,11 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
   const mutations = [];
   const attempts = [];
   let handler;
+  const checkpoints = new Map();
+  if(checkpointed){
+    env.set("SUPABASE_SERVICE_ROLE_KEY","fixture-service-only");
+    t.after(()=>env.delete("SUPABASE_SERVICE_ROLE_KEY"));
+  }
   t.mock.method(globalThis, "fetch", async (input, options) => {
     const url = new URL(input);
     if (url.origin === "https://api.openai.com" && url.pathname === "/v1/responses") {
@@ -66,6 +72,34 @@ async function harness(t, { workflow = "writing", content = null, kind = "idea",
       case "/rest/v1/sources":
       case "/rest/v1/production_approvals": return Response.json([]);
       case "/rest/v1/production_step_attempts": return Response.json(attempts);
+      case "/rest/v1/rpc/cbted_automatic_text_checkpoint": {
+        assert.equal(options.headers.Authorization, "Bearer fixture-service-only");
+        const body = JSON.parse(options.body);
+        const step = steps.find(row => row.step_key === body.p_step);
+        assert.equal(body.p_owner, owner);
+        assert.equal(body.p_attempt, step.attempt_number);
+        assert.equal(step.status, "in_progress");
+        let saved = checkpoints.get(step.step_key);
+        if(body.p_action === "start"){
+          if(!saved?.yielded) {
+            saved={replies:{},first_attempt:step.attempt_number};
+            checkpoints.set(step.step_key,saved);
+          }
+          saved.yielded=false;
+          return Response.json({accepted:true,replies:saved.replies,first_attempt:saved.first_attempt});
+        }
+        if(body.p_action === "save") saved.replies[body.p_key]=body.p_value;
+        if(body.p_action === "yield"){
+          saved.yielded=true;
+          step.status="pending";
+          step.evidence={...step.evidence,text_continuation:{attempt:body.p_attempt}};
+        }
+        if(body.p_action === "recover"){
+          step.status="pending";
+          return Response.json({accepted:true,recovered:true});
+        }
+        return Response.json({accepted:true});
+      }
       case "/rest/v1/rpc/cbted_skip_studio_ideas": {
         const expected = { p_run: runId, p_project: project, p_step: "idea_develop", p_expected_attempt: 0 };
         assert.deepEqual(JSON.parse(options.body), expected);
@@ -164,6 +198,57 @@ test("an explicit Ideas skip reaches the owner-scoped database with its exact at
   assert.equal(response.body.receipt.source_version_id, versionId);
   assert.equal(prompts.length, 0);
   assert.equal(mutations.length, 1);
+});
+
+test("automatic Ideas resumes its critic from the saved writer assessment with one fresh model call per worker", async t => {
+  const pass = successfulRead("The recorded assessment gives exact version evidence.");
+  const { call, steps, prompts } = await harness(t, { workflow: "idea_to_publish_audio", checkpointed: true, outputs:[ideas,pass,pass,pass] });
+  const next = () => call("execute-next", { automatic: true });
+  assert.equal((await next()).body.step, "idea_develop");
+  const firstCriticTick=await next();
+  assert.equal(firstCriticTick.body.text_checkpoint_saved,true);
+  assert.equal(steps[1].status,"pending");
+  assert.equal(prompts.length,2);
+  assert.equal((await next()).body.step,"idea_critique");
+  assert.equal(steps[1].status,"passed");
+  assert.equal(prompts.length,3);
+  assert.deepEqual(Object.keys(steps[1].evidence.editorial_consensus.receipts),["writer","critic"]);
+  assert.equal((await next()).body.step,"idea_refine");
+  assert.equal(prompts.length,4);
+  assert.deepEqual(Object.keys(steps[2].evidence.editorial_consensus.receipts),["writer","critic","editor"]);
+});
+
+test("an old interrupted Ideas claim resumes the same row with no provider dispatch in the recovery request",async t=>{
+  const {call,steps,prompts}=await harness(t,{workflow:"idea_to_publish_audio",checkpointed:true});
+  Object.assign(steps[0],{status:"in_progress",attempt_number:1,started_at:"2026-01-01T00:00:00Z"});
+  const recovered=await call("execute-next",{automatic:true});
+  assert.equal(recovered.body.text_checkpoint_saved,true);
+  assert.equal(steps[0].attempt_number,1);
+  assert.equal(steps[0].status,"pending");
+  assert.equal(prompts.length,0);
+});
+
+test("a timed-out model checkpoint retries once with a changed workload and records only completed replies", async () => {
+  const receipts = {};
+  const sent = [];
+  const body={store:false,model:"fixture",input:"synthetic brief"};
+  const persist = async (key,value) => { receipts[key]=value; };
+  const timeOut = async (request,signal)=>{
+    sent.push(request.reasoning.effort);
+    await new Promise(resolve=>setTimeout(resolve,12));
+    assert.equal(signal.aborted,true);
+    throw signal.reason;
+  };
+  await assert.rejects(checkpointedEditorialRequest(receipts,persist,timeOut,4)(body),EditorialCheckpointSaved);
+  await assert.rejects(checkpointedEditorialRequest(receipts,persist,timeOut,4)(body),EditorialProviderTimeout);
+  assert.deepEqual(sent,["high","medium"]);
+  const finished=await checkpointedEditorialRequest(receipts,persist,async request=>{
+    assert.equal(request.store,false);
+    return {id:"fixture",status:"completed",output:[]};
+  })(body);
+  assert.equal(finished.effort,"medium");
+  const reused=await checkpointedEditorialRequest(receipts,persist,async()=>assert.fail("Reissued an already completed model call"))(body);
+  assert.deepEqual(reused,finished);
 });
 
 test("an ideas-only version commissions a new draft and the critic receives its exact saved text", async t => {
