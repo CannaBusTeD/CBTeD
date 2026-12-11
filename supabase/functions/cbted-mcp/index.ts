@@ -21,7 +21,7 @@ const timelineTarget = { project_id: U, project_name: {type:"string",minLength:1
 const timelineTime = {type:"integer",minimum:0};
 const tools = [
   ...videoEditorTools(tool),
-  tool("cbted_get_rulebook","FIRST for any CBTeD creative work. Return the COMPLETE authoritative universal master workflow and the chosen studio procedure with content and source SHA. This server supplies rules, while ChatGPT itself uses its available native writing/image/video tools one operation at a time. Do not claim an action occurred until its native tool result is verified.",{studio:{type:"string",enum:["core","writing","visual","animation"],description:"Studio whose complete instructions should accompany universal rules."}},["studio"],true,true),
+  tool("cbted_get_rulebook","FIRST for any CBTeD creative work. Return the COMPLETE authoritative universal master workflow and the chosen studio procedure with content and source SHA. This server supplies rules, while ChatGPT itself uses its available native writing/image/video tools one operation at a time. Do not claim an action occurred until its native tool result is verified.",{studio:{type:"string",enum:["core","writing","visual","animation","audio"],description:"Studio whose complete instructions should accompany universal rules."}},["studio"],true,true),
   tool("cbted_list_projects","List projects belonging to the authenticated user, preserving project identity and continuity.",{},[],true),
   tool("cbted_get_project_context","Read an owned project, rules, assets, tasks, outputs, handoffs and the saved video timeline, including its duration and revision. For exact writing content call cbted_get_source_version after selecting the version.",{project_id:U},["project_id"],true),
   tool("cbted_get_video_timeline","Read the latest saved video edit in the owner's project by exact name or UUID. Reports the picture duration in milliseconds, cut timing, titles and draft revision. If no draft exists, lists known video asset durations separately. Supply either project_name or project_id.",timelineTarget,[],true),
@@ -310,11 +310,12 @@ async function runTool(name,a,token,user){
  }
  if(name==="cbted_get_rulebook"){
    const studio=a.studio||"core";
-   if(!["core","writing","visual","animation"].includes(studio))throw Error("Unknown studio");
+   if(!["core","writing","visual","animation","audio"].includes(studio))throw Error("Unknown studio");
    const paths=["core/CBTeD_Workflow.md"];
    if(studio==="writing")paths.push("writing/Writing_Studio.md","writing/Lyric_Master.md");
    if(studio==="visual")paths.push("visual/Visual_Studio.md","visual/sources/Image_Generation_Workflow.md","visual/Visual_Studio_Operating_Procedure.md");
    if(studio==="animation")paths.push("animation/Animation_Studio.md","animation/sources/Image_to_Video_Prompt_Master_Guide.md","animation/sources/Original_Image_to_Video_Guide_Archive.txt");
+   if(studio==="audio")paths.push("audio/Logic_Pro_Production.md","audio/Recording_Mixing_Reference.md");
    return {studio,source:"Pinned verbatim GitHub source snapshot",documents:paths.map(path=>({path,sha:RULEBOOK[path].sha,content:RULEBOOK[path].content})),execution_role:"ChatGPT performs creative operations using its own available native tools. MCP only supplies instructions and project state. Follow the full authoritative rules; no shortcut to a prompt-only substitute."};
  }
  if(name==="cbted_list_projects"){
