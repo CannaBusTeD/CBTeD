@@ -1,5 +1,7 @@
 # CBTeD StudioS LangGraph worker prototype
 
+For the private worker that runs the existing Automatic editorial requests outside Supabase, see [Private Studio editorial worker](../docs/STUDIO_EDITORIAL_WORKER.md). The LangGraph prototype below is a separate workflow.
+
 **Status: engineering prototype only. No running worker, model provider, private database connection or media generation is asserted.**
 
 This is an optional cyclic execution engine for the canonical CBTeD system. **Existing Supabase project `dmzzyfiwtosxtyekpbfi` remains authoritative** for project ownership, stage claiming, asset storage, independent approvals, version history, paid credits and completion.

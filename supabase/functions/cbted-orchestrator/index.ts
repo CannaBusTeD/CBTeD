@@ -68,6 +68,26 @@ function editorialCheckpoint(service, owner, run, step, attempt, action, key=nul
    p_run:run,p_owner:owner,p_step:step,p_attempt:attempt,p_action:action,p_key:key,p_value:value,
  },AbortSignal.timeout(8000));
 }
+function externalTextJob(service,owner,run,step,attempt,action,requestKey=null,modelRequest=null){
+ return requestJSON(ROOT+"/rest/v1/rpc/cbted_external_text_job",dbHeaders(service,true),"POST",{
+   p_owner:owner,p_run:run,p_step:step,p_attempt:attempt,p_action:action,p_request_key:requestKey,p_request:modelRequest,
+ },AbortSignal.timeout(8000));
+}
+async function privateTextWorker(request,body){
+ const credential=request.headers.get("x-cbted-worker-key")||"";
+ if(!/^[a-f0-9]{64}$/.test(credential))return json({error:"Private worker authentication required"},401);
+ if(!["ping","take","finish"].includes(body.action))return json({error:"Unsupported private worker action"},400);
+ const service=workerKey();
+ if(!service)return json({error:"The private worker connection is unavailable"},503);
+ const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(credential));
+ const credentialHash=Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,"0")).join("");
+ const result=await requestJSON(ROOT+"/rest/v1/rpc/cbted_external_text_worker",dbHeaders(service,true),"POST",{
+   p_credential_hash:credentialHash,p_action:body.action,
+   p_lease:body.action==="finish"?requiredUUID(body.lease,"worker lease"):null,
+   p_result:body.action==="finish"?body.result:null,
+ },AbortSignal.timeout(8000));
+ return result.authorized===true?json(result):json({error:"Private worker authentication required"},401);
+}
 function requestModel(body,signal){
  const secret=Deno.env.get("OPENAI_API_KEY");
  if(!secret)throw Error("Text provider is not configured");
@@ -94,6 +114,16 @@ async function state(token,runId){
    rest(token,"production_step_attempts",{run_id:"eq."+runId,order:"recorded_at.desc",limit:"140"})
  ]);
  return {run,steps,approvals,attempts};
+}
+async function stateForOwner(user,runId){
+ const snapshot=await state(user.token,runId);
+ if(snapshot.run.status!=="active" || snapshot.run.studio_automation?.mode!=="automatic")return snapshot;
+ const service=workerKey();
+ const pending=snapshot.steps.find(step=>step.status==="pending" && step.evidence?.text_continuation);
+ if(!service || !pending)return snapshot;
+ const queue=await externalTextJob(service,user.id,snapshot.run.id,pending.step_key,pending.attempt_number,"waiting");
+ if(queue.state!=="clear")pending.evidence={...pending.evidence,text_worker:queue.state==="ready"?"ready":queue.online?"working":"offline"};
+ return snapshot;
 }
 function latestDecisions(approvals){
  const m={};for(const item of approvals)m[item.step_key]=item.decision;return m;
@@ -460,6 +490,12 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
    return {executed:false,blocked:[{step:chosen.key,reason:"Cannot honestly review actual audio/video without a media-inspection adapter"}]};
  requireModelExecution(user,s,chosen);
  const actual=s.steps.find(x=>x.step_key===chosen.key);
+ const service=automatic && managedEditorialStep(chosen) ? workerKey() : null;
+ if(service && actual.evidence?.text_continuation){
+   const queue=await externalTextJob(service,user,s.run.id,chosen.key,actual.attempt_number,"waiting");
+   if(queue.state==="waiting")return {executed:false,step:chosen.key,text_checkpoint_saved:true,text_worker_waiting:true,
+     reason:queue.online?"The private text worker is completing this stage.":"Waiting for the private text worker to come online. This stage is saved."};
+ }
  const editorial=editorialRead(chosen.key,s);
  const fullWriting=s.steps.some(row=>row.step_key==="writing_draft");
  const sameManuscriptCheck=fullWriting && chosen.key==="writing_proofread";
@@ -577,8 +613,8 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
  }
  await mutate("cbted_claim_production_step",{p_run:s.run.id,p_step:chosen.key,expected_attempt:actual.attempt_number});
  if(chosen.kind==="text")onClaim?.(chosen.key);
- const service=automatic && managedEditorialStep(chosen) ? workerKey() : null;
  const checkpoint=service ? (action,key,value)=>editorialCheckpoint(service,user,s.run.id,chosen.key,actual.attempt_number+1,action,key,value) : null;
+ const offer=service ? (key,body)=>externalTextJob(service,user,s.run.id,chosen.key,actual.attempt_number+1,"offer",key,body) : null;
  let finishing=false;
  try{
    const saved=checkpoint ? await checkpoint("start") : null;
@@ -588,7 +624,7 @@ async function executeOne(token,user,s,delegatedOperation=null,automatic=false,o
    const modelText=runText.bind(null,checkpoint ? checkpointedEditorialRequest(saved.replies,async(key,value)=>{
      const persisted=await checkpoint("save",key,value);
      if(!persisted.accepted)throw Error("The exact editorial reply could not be checkpointed.");
-   },requestModel,()=>editorialModelTimeRemaining(WORKER_STARTED_AT),requestPlan,lyricStage) : null);
+   },requestModel,()=>editorialModelTimeRemaining(WORKER_STARTED_AT),requestPlan,lyricStage,offer) : null);
    const candidateState=saved ? {...s,steps:s.steps.map(step=>step.step_key===chosen.key
      ? {...step,attempt_number:saved.first_attempt-1} : step)} : s;
    let result;
@@ -788,9 +824,13 @@ Deno.serve(async(request)=>{
  if(request.method!=="POST")return json({error:"POST required"},405);
  try{
 
-  if(Number(request.headers.get("content-length")||0)>300000)return json({error:"Body too large"},413);
-  const body=await request.json();
+  const maximum=path==="text-worker"?620000:300000;
+  if(Number(request.headers.get("content-length")||0)>maximum)return json({error:"Body too large"},413);
+  const input=await request.text();
+  if(input.length>maximum)return json({error:"Body too large"},413);
+  const body=JSON.parse(input);
   if(!body||typeof body!=="object"||Array.isArray(body))throw Error("Invalid request");
+  if(path==="text-worker")return await privateTextWorker(request,body);
   if(path==="delegated-next"){
    try{return json(await delegatedNext(body));}
    catch(e){return json({error:String(e.message||"Delegated continuation unavailable").slice(0,320)},400);}
@@ -822,7 +862,7 @@ Deno.serve(async(request)=>{
    });
    return json({run_id,created:true,executed:false,workflow:plan.workflow,steps:plan.steps.length});
   }
-  if(path==="status")return json(await state(user.token,body.run_id));
+  if(path==="status")return json(await stateForOwner(user,body.run_id));
   if(path==="reviewed-writing-to-suno"){
    const run_id=await rpc(user.token,"cbted_handoff_reviewed_writing_to_suno",{
      p_writing_run:requiredUUID(body.run_id,"Writing run"),
