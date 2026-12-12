@@ -7,7 +7,7 @@ import { isVideoEditorTool, runVideoEditorTool, videoEditorTools } from "../supa
 
 const root = "../supabase/functions/cbted-mcp/";
 const moduleText=readFileSync(new URL(root+"index.ts",import.meta.url),"utf8");
-const docs=Array.from({length:12},(_,i)=>{
+const docs=Array.from({length:13},(_,i)=>{
  const text=readFileSync(new URL(root+"rule-"+(i+1)+".ts",import.meta.url),"utf8");
  return JSON.parse(text.replace(/^export const document = /,"").trim().replace(/;$/,""));
 });
@@ -105,7 +105,7 @@ const rpc=async(method,params={},auth=false)=>{
 };
 const health=await (await handler(new Request(base))).json();
 assert.equal(health.status,"online");
-assert.equal(health.rule_documents,12);
+assert.equal(health.rule_documents,docs.length);
 const meta=await(await handler(new Request(base+"/.well-known/oauth-protected-resource"))).json();
 assert.equal(meta.resource,base);
 assert.equal(meta.authorization_servers[0],"https://"+projectRef+".supabase.co/auth/v1");
@@ -159,6 +159,14 @@ for (const document of audioDocuments.slice(1)) {
   assert.equal(document.sha,createHash("sha1").update("blob "+raw.length+"\0").update(raw).digest("hex"));
 }
 assert.match(audioDocuments[1].content,/Post Pan send/);
+const animationRules = await rpc("tools/call", {name:"cbted_get_rulebook",arguments:{studio:"animation"}});
+assert.equal(animationRules.result.isError, false);
+const motionDocument = JSON.parse(animationRules.result.content[0].text).documents
+  .find(document => document.path === "animation/Camera_Direction_Rules.md");
+const motionRaw = readFileSync(new URL("../animation/Camera_Direction_Rules.md", import.meta.url));
+assert.equal(motionDocument?.content, motionRaw.toString("utf8"));
+assert.equal(motionDocument?.sha, createHash("sha1").update("blob "+motionRaw.length+"\0").update(motionRaw).digest("hex"));
+assert.match(motionDocument.content, /whip pan/);
 assert.equal(networkCalls,0,"Reading public bundled rules must not access private APIs");
 const blocked=await rpc("tools/call",{name:"cbted_list_projects",arguments:{}});
 assert.equal(blocked.result.isError,true);

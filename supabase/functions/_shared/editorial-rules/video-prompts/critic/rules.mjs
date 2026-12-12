@@ -1,1 +1,1 @@
-export default "Find generic prompting, implausible motion, drift from the verified still, continuity errors and timings that cannot work. Cite the prompt or shot that must change.";
+export default "Find generic or implausible motion, drift from the verified still, confused pivot, travel, zoom or focus, contradictory direction, invented reveals, unintended cuts and unworkable timing. Cite the exact shot and wording or endpoint that needs repair. Check screen direction and whether a continuous movement has a usable landing in its assigned duration.";
