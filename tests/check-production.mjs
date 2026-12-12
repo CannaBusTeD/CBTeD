@@ -5,6 +5,21 @@ import "./writing-handoff.test.mjs";
 import {AGENTS,GATED_KINDS,buildPlan,authorisation,modelInstruction,parseImageSize,reviewPassed,readEarlyVisualDraft} from "../supabase/functions/_shared/production.mjs";
 import {isLyricDraft,lyricEvidence,lyricReviewResult} from "../supabase/functions/_shared/lyric-review.mjs";
 
+test("automatic cinematography lessons reach the respective prompt writers", () => {
+ const getPrompt = step => modelInstruction(step, "core", "project", "brief", "reviewed artefacts", "instructions");
+ const plan = buildPlan({workflow:"song_video",intent:"execute"});
+ const still = getPrompt(plan.steps.find(step => step.agent === "visual_prompt_writer"));
+ const motion = getPrompt(plan.steps.find(step => step.agent === "motion_prompt_writer"));
+ const writing = getPrompt(plan.steps.find(step => step.agent === "writing_author"));
+ assert.match(still, /lesson=still-image-prompt/);
+ assert.match(still, /camera height, distance and angle/);
+ assert.doesNotMatch(still, /lesson=source-still/);
+ assert.match(motion, /lesson=source-still/);
+ assert.match(motion, /lesson=text-to-video/);
+ assert.match(motion, /verified starting image/);
+ assert.doesNotMatch(writing, /Cinematography Bible/);
+});
+
 test("explanation and planning cannot authorise generation",()=>{
   const plan=buildPlan({workflow:"visual",intent:"plan"});
   assert.equal(plan.steps.filter(s=>s.kind==="image").length,1);

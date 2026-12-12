@@ -141,6 +141,21 @@ export function authorisation({plan,step_key,states={},approvals={},rules_change
   if(step.approval_required&&approvals[step.key]!=="approved")return {allowed:false,reason:"Explicit step approval is missing or revoked"};
   return {allowed:true,reason:"Eligible for an atomic claim"};
 }
+const cameraCourse = "https://studio.cannabusted.com/studio/toolbox?guide=camera-animation&lesson=";
+
+const cameraWriterLessons = {
+  visual_prompt_writer: [
+    "Cinematography Bible — still-image prompt lesson: " + cameraCourse + "still-image-prompt",
+    "Build a single still. Name the subject and fixed reference details, location and moment. Choose camera height, distance and angle for the intended perspective, then describe lens character and framing. Give light direction, softness and motivation, and say what the crop must preserve. Keep the reviewed storyboard, references and delivery ratio authoritative. Describe visible effects such as foreground scale or compressed-looking layers alongside any focal-length term.",
+  ],
+  motion_prompt_writer: [
+    "Cinematography Bible — camera movement: " + cameraCourse + "write-the-shot",
+    "If a verified starting image is attached, treat it as the opening frame. Preserve identity, wardrobe, composition, light and screen direction unless the brief calls for a change. Use a path and reveal the frame can support. Image-to-video lesson: " + cameraCourse + "source-still",
+    "For text-to-video, establish subject, setting, light and opening frame before describing what changes. Text-to-video lesson: " + cameraCourse + "text-to-video",
+    "Describe one main camera move per shot with its starting framing, direction, pace, subject or landmark, and final framing or hold. State subject motion separately. A push translates the camera; a zoom changes the field of view; a focus pull changes the plane of sharpness. Follow assigned duration and verified provider controls. Leave exact beat cuts to the edit.",
+  ],
+};
+
 export function modelInstruction(step,masterRules,projectRules,original,priorResults,instructions){
   if(!step||!AGENTS[step.agent])throw Error("Unknown agent");
   const payload=[
@@ -152,7 +167,8 @@ export function modelInstruction(step,masterRules,projectRules,original,priorRes
     "Current creative request:",instructions,
     "Actual original source:",original,
     "Earlier verified stage outputs:",priorResults,
-    "This stage and no other:",step.key+" :: "+step.description
+    "This stage and no other:",step.key+" :: "+step.description,
+    ...(Object.hasOwn(cameraWriterLessons, step.agent) ? cameraWriterLessons[step.agent] : [])
   ].join("\n\n");
   if(payload.length>180000)throw Error("Authoritative context exceeds the configured limit; split or archive project inputs without silently truncating rules");
   return payload;
