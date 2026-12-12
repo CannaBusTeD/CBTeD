@@ -1,10 +1,20 @@
-# Camera direction for Animation
+# Camera direction for Images and Animation
 
-The [Camera Animation Prompt Guide in the Studio Toolbox](https://studio.cannabusted.com/studio/toolbox?guide=camera-animation) contains worked examples, a camera-move search, and guidance for handing verified shots from Animation to Video.
+The [Cinematography Bible in the Studio Toolbox](https://studio.cannabusted.com/studio/toolbox?guide=camera-animation) contains lessons on real cameras, still-image prompts and camera motion. Automatic prompt writers receive the essential direction for their assigned stage in the model context.
+
+## Still images and photography
+
+- Use the [lens and perspective lesson](https://studio.cannabusted.com/studio/toolbox?guide=camera-animation&lesson=lens-choice) to choose camera distance, height and angle for the desired spatial relationship. Then choose field of view and the intended framing. Use a visual consequence, such as the foreground growing relative to the background, alongside a lens name.
+- Set the subject, action, light direction and softness, crop, and continuity details from the approved shot. Keep important objects and faces clear of the delivery crop. Open the [still-image prompt lesson](https://studio.cannabusted.com/studio/toolbox?guide=camera-animation&lesson=still-image-prompt) for an example.
+
+## Choose the video prompt format
+
+- For [image-to-video](https://studio.cannabusted.com/studio/toolbox?guide=camera-animation&lesson=source-still), use the verified still as the opening shot and spend the prompt on what moves. Keep the shot geography consistent.
+- For [text-to-video](https://studio.cannabusted.com/studio/toolbox?guide=camera-animation&lesson=text-to-video), first establish who is in frame, where the shot starts, and what the light is doing. Then write the camera and subject motion in time order.
 
 ## The writer’s check
 
-- Start with the exact approved still and the assigned shot duration. Name what the camera should reveal or emphasise. Draft one motivated trajectory using the start framing, direction, pace, subject or landmark and end framing or hold.
+- Start with the assigned shot duration and the exact approved still when one is supplied. Name what the camera should reveal or emphasise. Draft one motivated trajectory using the start framing, direction, pace, subject or landmark and end framing or hold.
 - Describe the movement inside this shot. Keep still-image composition and identity as visual authority, with exact reference roles checked in the selected tool. Give the subject and atmosphere separate motion only where the shot needs it.
 - A pan or tilt pivots. A dolly, truck or pedestal translates. An orbit travels around the subject. A crane changes height along a sweep. A zoom changes field of view, and a rack focus changes the plane of sharpness. A whip pan is a rapid pivot with a landing or an edit handle. Specify what should move in the frame so the words and the expected result agree.
 - Express camera paths and shot action in clear chronological language. Use a stable start, an understandable trajectory and a usable finish. Anchor sideways and orbital directions to a visible landmark or the subject’s own left or right.

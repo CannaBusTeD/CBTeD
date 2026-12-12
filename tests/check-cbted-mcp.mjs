@@ -127,7 +127,7 @@ assert.ok(list.result.tools.find(t=>t.name==="cbted_list_projects").securitySche
 const rules=await rpc("tools/call",{name:"cbted_get_rulebook",arguments:{studio:"visual"}});
 assert.equal(rules.result.isError,false);
 const payload=JSON.parse(rules.result.content[0].text);
-assert.equal(payload.documents.length,4);
+assert.equal(payload.documents.length,5);
 assert.match(payload.documents[0].content,/Source first/);
 assert.match(payload.documents[2].content,/Image Generation Workflow/);
 const writingRules=await rpc("tools/call",{name:"cbted_get_rulebook",arguments:{studio:"writing"}});
@@ -167,6 +167,10 @@ const motionRaw = readFileSync(new URL("../animation/Camera_Direction_Rules.md",
 assert.equal(motionDocument?.content, motionRaw.toString("utf8"));
 assert.equal(motionDocument?.sha, createHash("sha1").update("blob "+motionRaw.length+"\0").update(motionRaw).digest("hex"));
 assert.match(motionDocument.content, /whip pan/);
+const visualDocument = payload.documents.find(document => document.path === motionDocument.path);
+assert.deepEqual(visualDocument, motionDocument);
+assert.match(visualDocument.content, /lesson=still-image-prompt/);
+assert.match(motionDocument.content, /lesson=text-to-video/);
 assert.equal(networkCalls,0,"Reading public bundled rules must not access private APIs");
 const blocked=await rpc("tools/call",{name:"cbted_list_projects",arguments:{}});
 assert.equal(blocked.result.isError,true);
