@@ -1,0 +1,53 @@
+name: Verify installed project and section sharing
+
+# Keep this workflow on the named release branch. The first commit runs only
+# credential preflight. Change release-phase.json to verify-installed only after
+# the reviewed SQL and cbted-share-assets function have been installed.
+on:
+  push:
+    branches: [release/project-section-sharing-20261215]
+    paths:
+      - ".github/workflows/accept-project-section-sharing.yml"
+      - "scripts/sharing-release/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cbted-supabase-production
+  cancel-in-progress: false
+
+jobs:
+  acceptance:
+    if: github.repository == 'CannaBusTeD/CBTeD' && github.ref == 'refs/heads/release/project-section-sharing-20261215'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: cbted-production
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24.24.0"
+      - name: Install the pinned Supabase CLI in an isolated directory
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/cbted-sharing-cli" --no-save --ignore-scripts --no-audit --no-fund @supabase/cli-linux-x64@3.6.0
+          echo "$RUNNER_TEMP/cbted-sharing-cli/node_modules/@supabase/cli-linux-x64/bin" >> "$GITHUB_PATH"
+      - name: Validate the release runner without credentials
+        run: |
+          node --check scripts/sharing-release/run-hosted.mjs
+          node --test scripts/sharing-release/run-hosted.test.mjs
+      - name: Run the fixed release phase
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: node scripts/sharing-release/run-hosted.mjs
+      - name: Save the credential-free receipt
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cbted-sharing-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-checks/hosted-sharing-acceptance.json
+          if-no-files-found: warn
+          retention-days: 7
