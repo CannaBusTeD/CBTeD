@@ -22,6 +22,21 @@ Use the image as visual authority. Preserve identity, geometry and style through
 ## Chronological prompt construction
 Begin with the action that must occur immediately. Describe the evolving middle of the shot and finish with the intended end pose, camera state and atmosphere. Keep motion physically coherent with the input image. Do not repeatedly describe static wardrobe, faces, colours or props already visible unless a specific correction or provider limitation makes that necessary.
 
+## Conversational motion prompts
+
+A creator reported a more fluid result after using a short, conversational prompt for a seat-change action. This records feedback on one generated clip, not a benchmark or a guarantee of cut-free motion. Use this method as the starting point for comparable simple action shots, while preserving the creator's requested choreography.
+
+- Give the shot one essential visible action. Write its beginning, movement and settling in simple chronological sentences.
+- Let the actual starting image control geometry, identity, lighting and style. Spend the prompt on what changes.
+- If another image is only a pose or position guide, use it only for that declared purpose. Do not let it introduce a new room, visual style or scene. Keep required endpoint controls distinct from optional guides.
+- Make the camera serve the action with one understandable path. Describe smooth, continuous movement and include the creator's no-cuts instruction. These words express intent; the returned clip still needs inspection.
+- Give background performers concrete ongoing tasks where they are present. Carry the established soft breeze through visible hair, fabric or other suitable details.
+- Describe who performs the action and what happens, without finger-by-finger hand anatomy or unnecessary technical micromanagement. Keep source-image anatomy checks and any explicitly required contact constraints separate and intact.
+- Use relative pacing such as gradually, as they move, and once they settle. When the creator prefers duration in the generation settings, keep it there; add exact prompt timestamps only when a requested beat genuinely needs them.
+- Keep future plot, unrelated reveals and incidental technical detail out of this clip.
+
+The structured template below remains useful as an internal completeness check. For this method, deliver the motion prompt as concise conversational prose rather than turning each check into another instruction block.
+
 ## Camera and story
 Select a purposeful camera path. A slow push-in can build intimacy or tension; an orbit reveals depth and relationships; tracking follows action; a locked-off shot allows the subject to dominate; a rise or crane movement changes scale and perspective. These are examples, not required effects.
 
