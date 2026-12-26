@@ -159,6 +159,11 @@ for (const document of audioDocuments.slice(1)) {
   assert.equal(document.sha,createHash("sha1").update("blob "+raw.length+"\0").update(raw).digest("hex"));
 }
 assert.match(audioDocuments[1].content,/Post Pan send/);
+assert.match(audioDocuments[1].content,/Required Mac-to-iPad roundtrip preflight/);
+assert.match(audioDocuments[1].content,/exact patches, samples, articulations, MIDI effects/);
+assert.match(audioDocuments[1].content,/Bounce in Place/);
+assert.match(audioDocuments[1].content,/self-contained Logic project package/);
+assert.match(audioDocuments[1].content,/Mac-only inspection is not iPad playback verification/);
 const animationRules = await rpc("tools/call", {name:"cbted_get_rulebook",arguments:{studio:"animation"}});
 assert.equal(animationRules.result.isError, false);
 const motionDocument = JSON.parse(animationRules.result.content[0].text).documents
