@@ -29,9 +29,11 @@ Voice and register
     • First person over accusatory second person.
     • No meta-commentary about songwriting inside the song.
     • No redemptive or absolution endings.
-    • Culturally neutral and universal. Never set in Britain unless the song is about something in
-       Britain. No British regionalisms or quaint vernacular ("old boy", "bloke", "kettle"; "coat" is
-       flexible).
+    • Write in natural, contemporary, geographically neutral English. Never infer the writer's
+       voice, dialect or cultural register from their location or nationality. Do not introduce
+       regionalisms, stereotyped expressions or slang to imitate an accent. Use a specific dialect
+       only when explicitly requested by the author. Follow the author's actual writing and explicit
+       creative choices; do not introduce a geographic setting unless it serves the requested story.
     • Don't introduce gendered characters where the original language was neutral.
 
 Banned imagery
@@ -74,7 +76,7 @@ acknowledge the overcorrection directly.
 
 Additional author-established lyric rules (Supabase CBTeD Test, 2026-11-11)
     • Banned construction: "X does what X does" and variants. Synthetic tic; cut on sight.
-    • Plain contemporary English. No Americanisms, archaic words or artificially poetic diction. Britishness comes through the author's editorial pass, not prompting.
+    • Plain contemporary English. Avoid dated, archaic or artificially poetic diction. Do not introduce regional intensifiers (including "bloody") unless directly supplied or explicitly requested by the author. At final review, reject geographic voice assumptions and repair any introduced dialect caricature.
     • Dry gallows humour is a creative goal, not merely something to preserve. It should sharpen the point rather than soften it; flag jokes that cushion the blow.
     • Each content word should occur only once across a song unless deliberately repeated as a motif. When a content word repeats, ask the author whether it is motif or accident before cutting.
     • Dense rhyme architecture: internal and slant rhyme, consonant threading across lines, not just end rhymes. Flag filler rhymes and line-end words chosen only to rhyme.
